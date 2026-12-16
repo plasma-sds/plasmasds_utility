@@ -53,10 +53,13 @@ class _Handle(SFTPHandle):
     def read(self, offset, length):
         if self.stub.on_read is not None:
             self.stub.on_read(self.remote, offset)
+        if getattr(self, "cut_off", False):  # requests already queued at the cut
+            return paramiko.SFTP_FAILURE
         cut = self.stub.cut.get(self.remote)
         if cut is not None:
             if offset >= cut:
                 del self.stub.cut[self.remote]
+                self.cut_off = True
                 self.stub.drop_connections()
                 return paramiko.SFTP_FAILURE
             length = min(length, cut - offset)

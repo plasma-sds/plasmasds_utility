@@ -600,44 +600,84 @@ def test_download_resumes_a_partial_file(sftp_server, tmp_path, home, cut):
     assert sum(length for _, length in reads) == len(BODY) - cut
 
 
-@pytest.mark.parametrize("cut", [1, 32768, 50000, len(BODY) - 1])
-def test_cut_transfer_keeps_a_prefix_that_the_next_download_completes(
-    sftp_server, tmp_path, home, sleeps, cut
+@pytest.fixture
+def cut_at(sftp_server, monkeypatch):
+    """Cut the connection once REMOTE has been read, and saved, up to a byte.
+
+    The server holds the request past the cut until the client has passed on
+    every byte before it, so nothing is still in flight when the connection
+    drops.
+    """
+    received = [0]
+    arrived = threading.Condition()
+    progress = _config.progress
+
+    def spy(verb, name, total, done=0):
+        report = progress(verb, name, total, done)
+
+        def callback(count, total=None):
+            report(count, total)
+            with arrived:
+                received[0] = count
+                arrived.notify_all()
+
+        return callback
+
+    monkeypatch.setattr(_config, "progress", spy)
+
+    def cut(byte):
+        def wait(remote, offset):
+            if remote == str(REMOTE) and offset >= byte and remote in sftp_server.cut:
+                with arrived:
+                    arrived.wait_for(lambda: received[0] >= byte, timeout=10)
+
+        sftp_server.cut[str(REMOTE)] = byte
+        sftp_server.on_read = wait
+
+    return cut
+
+
+def served_bytes(stub, start=0):
+    """Return the offsets and the number of bytes of REMOTE read since start."""
+    reads = stub.reads[str(REMOTE)][start:]
+    return [offset for offset, _ in reads], sum(length for _, length in reads)
+
+
+# At block boundaries: a block the connection cuts short is lost with it, as
+# paramiko's read waits for the rest of the block.
+@pytest.mark.parametrize("cut", [32768, 65536, 98304])
+def test_cut_transfer_keeps_what_arrived_for_the_next_download(
+    sftp_server, tmp_path, home, sleeps, cut_at, cut
 ):
     serve(tmp_path, BODY)
-    sftp_server.cut[str(REMOTE)] = cut
+    cut_at(cut)
     target = home / "x.h5"
     target.write_bytes(b"previous")
     with pytest.raises(TransferError) as error:
         download(target, attempts=1)
     assert target.read_bytes() == b"previous"  # never a partial file
-    # Data may still be in flight when the connection drops: whatever arrived
-    # is kept (an empty file is not), and the message names it.
-    kept = list(home.glob(".x.h5.*.part"))
-    if kept:
-        assert f"{kept[0]} is kept" in str(error.value)
-    assert all(BODY.startswith(path.read_bytes()) for path in kept)
-    assert all(path.stat().st_size > 0 for path in kept)
+    partial = _files.partial_path(target, len(BODY), TIMESTAMP)
+    assert partial.read_bytes() == BODY[:cut]
+    assert f"{partial} is kept" in str(error.value)
+    before = len(sftp_server.reads[str(REMOTE)])
     download(target)
     assert target.read_bytes() == BODY
     assert hidden(home) == []
-    second = sftp_server.reads[str(REMOTE)][-1:]
-    assert second and second[0][0] + second[0][1] == len(BODY)
+    offsets, count = served_bytes(sftp_server, before)
+    assert min(offsets) >= cut
+    assert count == len(BODY) - cut
 
 
 def test_retried_attempt_resumes_where_the_last_one_stopped(
-    sftp_server, tmp_path, home, sleeps
+    sftp_server, tmp_path, home, sleeps, cut_at
 ):
     serve(tmp_path, BODY)
-    sftp_server.cut[str(REMOTE)] = 50000
-    sessions = []
-    sftp_server.on_read = lambda path, offset: sessions.append(
-        (sftp_server.connections, offset)
-    )
+    cut_at(65536)
     download(home / "x.h5")
     assert (home / "x.h5").read_bytes() == BODY
     assert sleeps == [1.0]
-    assert min(offset for session, offset in sessions if session == 2) > 0
+    assert sftp_server.connections == 2
+    assert served_bytes(sftp_server)[1] == len(BODY)  # no byte read twice
 
 
 def test_partial_file_of_a_changed_server_file_is_discarded(
@@ -699,9 +739,10 @@ def test_interrupted_download_keeps_its_partial_file(
     assert kept and BODY.startswith(kept)
     assert not _files.lock_path(target).exists()
     monkeypatch.setattr(_config, "progress", progress)
+    before = len(sftp_server.reads[str(REMOTE)])
     download(target)
     assert target.read_bytes() == BODY
-    assert min(o for o, _ in sftp_server.reads[str(REMOTE)][-1:]) >= len(kept)
+    assert min(served_bytes(sftp_server, before)[0]) >= len(kept)
 
 
 def test_resumed_download_says_where_it_resumes(
