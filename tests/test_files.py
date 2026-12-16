@@ -2,8 +2,6 @@ import errno
 import logging
 import os
 import stat
-import subprocess
-import sys
 import threading
 
 import pytest
@@ -161,45 +159,6 @@ def test_temporary_names_are_retried_when_taken(home, monkeypatch):
         partial.file.write(b"data")
     assert (home / "a.bin").read_bytes() == b"data"
     assert (home / ".a.bin.0000.part").read_bytes() == b"someone else's"
-
-
-HOLD_LOCK = """
-import sys
-from pathlib import Path
-from plasmasds_utility import _files
-try:
-    with _files.locked(Path(sys.argv[1])):
-        print("locked", flush=True)
-        sys.stdin.read()
-except _files.FileInUseError:
-    print("in use", flush=True)
-"""
-
-
-@pytest.fixture
-def other_process():
-    """Start a process that takes the lock of a target and holds it until stopped.
-
-    Returns the process, or None if the lock was in use.
-    """
-    started = []
-
-    def start(target):
-        child = subprocess.Popen(
-            [sys.executable, "-c", HOLD_LOCK, str(target)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        started.append(child)
-        answer = child.stdout.readline()
-        assert answer in ("locked\n", "in use\n")
-        return child if answer == "locked\n" else None
-
-    yield start
-    for child in started:
-        child.kill()
-        child.wait()
 
 
 def test_lock_file_is_removed_on_release(home):
