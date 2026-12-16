@@ -15,7 +15,9 @@ import errno
 import logging
 import os
 import secrets
+import stat
 import threading
+from pathlib import Path
 
 from plasmasds_utility.exceptions import PathError, TransferError
 
@@ -496,3 +498,91 @@ def resuming(target, size, mtime):
                     os.unlink(partial)
             raise
         _finish(partial, target, size, mtime)
+
+
+def _leftover_of(name):
+    """Return the target name a partial or lock file name belongs to, or None.
+
+    Only names :func:`resuming` and :func:`locked` give count:
+    ``.<name>.<size>-<mtime>.part`` and ``.<name>.lock``.
+    """
+    if not name.startswith("."):
+        return None
+    if name.endswith(".lock"):
+        return name[1 : -len(".lock")] or None
+    if name.endswith(".part"):
+        base, dot, version = name[1 : -len(".part")].rpartition(".")
+        if dot and base and "-" in version and _is_version(version):
+            return base
+    return None
+
+
+def remove_leftovers(directory, *, dry_run=False):
+    """Remove the partial and lock files that interrupted downloads left behind.
+
+    Looks below directory for ``.<name>.<size>-<mtime>.part`` files (see
+    :func:`partial_path`) and empty ``.<name>.lock`` files (see
+    :func:`lock_path`), without following links to folders. For each target,
+    takes its lock without waiting: a target locked by a running download is
+    skipped, and otherwise its partial files are removed, and then its lock
+    file, while the lock is held. Nothing else
+    is touched.
+
+    Parameters
+    ----------
+    directory : pathlib.Path
+        The folder to search, with its subfolders.
+    dry_run : bool, default False
+        True only lists the files found, including those of running downloads,
+        and removes nothing.
+
+    Returns
+    -------
+    list of pathlib.Path
+        The files removed (with ``dry_run``, found), sorted.
+    """
+    found = {}  # target -> its partial and lock files
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            target_name = _leftover_of(name)
+            if target_name is None:
+                continue
+            path = Path(folder, name)
+            try:
+                status = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(status.st_mode):
+                continue
+            if name.endswith(".lock") and status.st_size:
+                continue  # not a lock file of locked(), which writes nothing
+            found.setdefault(Path(folder, target_name), []).append(path)
+    if dry_run:
+        return sorted(path for paths in found.values() for path in paths)
+    removed = []
+    for target, paths in sorted(found.items()):
+        try:
+            with locked(target):
+                for path in paths:
+                    if path.suffix != ".part":
+                        continue
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        logger.warning("cannot remove %s: %s", path, error)
+                        continue
+                    removed.append(path)
+        except FileInUseError:
+            logger.info("not removing the partial files of %s: in use", target)
+            continue
+        except PathError as error:
+            logger.warning("not removing the partial files of %s: %s", target, error)
+            continue
+        lock = lock_path(target)
+        if lock in paths and not lock.exists():
+            removed.append(lock)  # removed on release
+    for path in removed:
+        logger.info("removed %s", path)
+    return sorted(removed)

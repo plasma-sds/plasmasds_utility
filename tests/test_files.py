@@ -381,3 +381,68 @@ def test_resumed_files_get_the_mode_of_any_new_file(home, umask, mode):
     finally:
         os.umask(previous)
     assert mode_of(home / "x.h5") == mode
+
+
+def files_below(directory):
+    return sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*"))
+
+
+@pytest.fixture
+def leftover_tree(home):
+    """A data folder with partial and lock files, and files that only look alike."""
+    data = home / "data"
+    for name, body in {
+        "a/x.h5": b"data",
+        "a/.x.h5.100-1519422481.part": b"partial",
+        "a/.x.h5.lock": b"",
+        "a/b/.y.5-6.part": b"partial",
+        "a/.z.lock": b"",  # left by a process stopped before writing anything
+        "a/.x.h5.0a1b2c3d.part": b"a temporary file of an HTTPS download",
+        "a/.x.backup.part": b"not ours",
+        "a/.notes.lock": b"not ours: not empty",
+        "a/x.5-6.part": b"not hidden: a data file",
+    }.items():
+        path = data / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    return data
+
+
+OURS = ["a/.x.h5.100-1519422481.part", "a/.x.h5.lock", "a/.z.lock", "a/b/.y.5-6.part"]
+
+
+def test_leftovers_are_removed_and_nothing_else(leftover_tree):
+    before = files_below(leftover_tree)
+    removed = _files.remove_leftovers(leftover_tree)
+    assert [p.relative_to(leftover_tree).as_posix() for p in removed] == OURS
+    assert files_below(leftover_tree) == [p for p in before if p not in OURS]
+
+
+def test_dry_run_lists_the_leftovers_and_removes_nothing(leftover_tree):
+    before = files_below(leftover_tree)
+    found = _files.remove_leftovers(leftover_tree, dry_run=True)
+    assert [p.relative_to(leftover_tree).as_posix() for p in found] == OURS
+    assert files_below(leftover_tree) == before
+
+
+def test_leftovers_of_running_downloads_are_kept(leftover_tree, other_process):
+    assert other_process(leftover_tree / "a" / "x.h5") is not None
+    with _files.locked(leftover_tree / "a" / "b" / "y"):  # in this process
+        removed = _files.remove_leftovers(leftover_tree)
+        assert (leftover_tree / "a" / "b" / ".y.5-6.part").exists()
+    assert [p.relative_to(leftover_tree).as_posix() for p in removed] == ["a/.z.lock"]
+    assert (leftover_tree / "a" / ".x.h5.100-1519422481.part").exists()
+
+
+def test_leftovers_of_a_missing_folder(home):
+    assert _files.remove_leftovers(home / "missing") == []
+
+
+@posix_only
+def test_leftovers_behind_a_folder_link_are_not_touched(leftover_tree, home):
+    outside = home / "elsewhere"
+    outside.mkdir()
+    (outside / ".x.1-2.part").write_bytes(b"partial")
+    (leftover_tree / "link").symlink_to(outside)
+    _files.remove_leftovers(leftover_tree)
+    assert (outside / ".x.1-2.part").exists()

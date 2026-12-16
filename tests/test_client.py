@@ -1244,3 +1244,17 @@ def test_check_updates_replaces_a_linked_file_and_keeps_its_target(servers, tmp_
     assert not linked.is_symlink()
     assert linked.read_bytes() == b"new!"
     assert elsewhere.read_bytes() == b"old!"
+
+
+def test_remove_partial_files_in_the_client_directory(home):
+    client = DataClient("renate-od")
+    target = client.local_path("a/x.h5")
+    partial = target.parent / ".x.h5.100-1519422481.part"
+    place(partial, b"partial")
+    place(target, b"data")
+    assert client.remove_partial_files(dry_run=True) == [partial]
+    assert partial.exists()
+    assert client.remove_partial_files() == [partial]
+    assert not partial.exists()
+    assert target.read_bytes() == b"data"
+    assert client.remove_partial_files() == []

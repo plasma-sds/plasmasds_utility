@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from plasmasds_utility import _config, _https, _paths, _sftp
+from plasmasds_utility import _config, _files, _https, _paths, _sftp
 from plasmasds_utility.exceptions import (
     AuthError,
     ConfigError,
@@ -600,6 +600,35 @@ class DataClient:
             f"{key!r} is not on disk, and no server is contacted "
             f"({_config.server_access_note()})"
         )
+
+    def remove_partial_files(self, *, dry_run=False):
+        """Remove the partial files that interrupted downloads left behind.
+
+        A private download that fails or is interrupted keeps what it received
+        in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
+        and the next download of that file continues it. This removes such
+        files, and the lock files ``.<name>.lock`` that a process stopped
+        mid-download may leave, everywhere below :meth:`client_dir`. Links to
+        folders are not followed. A file that a running download, in this or
+        another process, is writing is skipped. Nothing else is touched.
+
+        Parameters
+        ----------
+        dry_run : bool, default False
+            True only lists the files, including those of running downloads,
+            and removes nothing.
+
+        Returns
+        -------
+        list of pathlib.Path
+            The files removed, or with ``dry_run`` the files found, sorted.
+
+        Raises
+        ------
+        ConfigError
+            As for :meth:`client_dir`.
+        """
+        return _files.remove_leftovers(self.client_dir(), dry_run=dry_run)
 
     def check_updates(self):
         """Check every local data file against its server and download newer ones.
