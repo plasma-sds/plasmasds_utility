@@ -1,17 +1,185 @@
-"""Write files atomically: through a temporary file moved into place when complete.
+"""Write files atomically: through a partial file moved into place when complete.
 
-Used for downloads and for the user configuration file, so a failed or interrupted
-write never leaves a partial file under the target name.
+:func:`writing` is used for HTTPS downloads and the user configuration file: a
+failed or interrupted write removes its partial file. :func:`resuming` is used for
+SFTP downloads: a failed or interrupted download keeps its partial file, and the
+next download of the same server file continues it. In both, the target name only
+ever holds a complete file.
+
+:func:`locked` keeps two processes from writing the same target at once, with a
+lock file next to it.
 """
 
 import contextlib
+import errno
 import logging
 import os
 import secrets
+import threading
 
-from plasmasds_utility.exceptions import PathError
+from plasmasds_utility.exceptions import PathError, TransferError
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger("plasmasds_utility")
+
+
+class FileInUseError(TransferError):
+    """Another process is writing the same local file (a TransferError, not retried)."""
+
+
+_held_guard = threading.Lock()
+_held = set()  # the lock files this process holds, as normalised absolute paths
+_LOCK_TRIES = 10  # a POSIX lock file removed or replaced while being locked
+# Errors that mean "locked by someone else", and "this file system cannot lock".
+# msvcrt.locking: EACCES, EBUSY, a Windows lock violation (33) and EDEADLOCK.
+_CONTENDED = (
+    {13, 16, 33, 36}
+    if os.name == "nt"
+    else {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
+)
+_UNSUPPORTED = {errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP}
+
+
+def lock_path(target):
+    """Return the lock file of target: ``.<name>.lock`` next to it."""
+    return target.parent / f".{target.name}.lock"
+
+
+def _in_use(target):
+    return FileInUseError(
+        f"another process is downloading {target}; try again when it has finished"
+    )
+
+
+def _try_lock(fd):
+    """Take a non-blocking exclusive lock on fd; raise OSError if that fails."""
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _acquire(path, target):
+    """Open and lock the lock file path; return its fd, or None if it cannot lock.
+
+    On POSIX the locked file must still be the one at path: a holder removes
+    it when done (see :func:`_release`), and a process that opened it just
+    before then would otherwise hold a lock on a file nobody else sees.
+    """
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    for _ in range(_LOCK_TRIES):
+        try:
+            fd = os.open(path, flags, 0o666)
+        except OSError as error:
+            raise PathError(f"cannot create the lock file {path}: {error}") from error
+        try:
+            _try_lock(fd)
+        except OSError as error:
+            os.close(fd)
+            if error.errno in _CONTENDED:
+                raise _in_use(target) from error
+            if error.errno in _UNSUPPORTED:
+                logger.warning(
+                    "cannot lock %s (%s): the file system does not support locks, "
+                    "so two processes downloading this file at once are not "
+                    "kept apart",
+                    path,
+                    error,
+                )
+                return None
+            raise PathError(f"cannot lock {path}: {error}") from error
+        if os.name == "nt":
+            return fd
+        try:
+            on_disk = os.stat(path)
+        except FileNotFoundError:
+            on_disk = None
+        mine = os.fstat(fd)
+        if on_disk is not None and (on_disk.st_dev, on_disk.st_ino) == (
+            mine.st_dev,
+            mine.st_ino,
+        ):
+            return fd
+        os.close(fd)
+    raise PathError(f"cannot lock {path}: it was replaced {_LOCK_TRIES} times")
+
+
+def _release(fd, path):
+    """Remove the lock file path and release the lock on fd.
+
+    On POSIX the file is removed while still locked, so nobody can lock it
+    after it is released and still believe it is the lock file. On Windows a
+    file open elsewhere cannot be removed, so it is unlocked and closed first,
+    and removed only if nobody else has it open.
+    """
+    if fd is None:  # not locked: the file system cannot
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return
+    if os.name == "nt":
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def locked(target):
+    """Hold the lock of target, so no other process writes it meanwhile.
+
+    The lock is taken on the file ``.<name>.lock`` next to target (see
+    :func:`lock_path`), without waiting, and released when the block ends or the
+    process does; the lock file is removed on release. A second request for the
+    same target in this process (by another thread, say) is refused as well,
+    without touching the lock file.
+
+    The lock is a safeguard, not a guarantee: on network file systems (NFS,
+    Lustre, GPFS) a lock may silently not keep other machines out, and a file
+    system without locks gives a warning and no lock. :func:`resuming` stays
+    consistent without it.
+
+    Parameters
+    ----------
+    target : pathlib.Path
+        The file to lock. Its directory must exist.
+
+    Raises
+    ------
+    FileInUseError
+        If another process or thread holds the lock.
+    PathError
+        If the lock file cannot be created or locked.
+    """
+    path = lock_path(target)
+    key = os.path.normcase(os.path.abspath(path))
+    with _held_guard:
+        if key in _held:
+            raise _in_use(target)
+        _held.add(key)
+    try:
+        fd = _acquire(path, target)
+        try:
+            yield
+        finally:
+            _release(fd, path)
+    finally:
+        with _held_guard:
+            _held.discard(key)
 
 
 class _Partial:

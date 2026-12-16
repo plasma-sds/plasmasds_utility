@@ -1,6 +1,10 @@
+import errno
 import logging
 import os
 import stat
+import subprocess
+import sys
+import threading
 
 import pytest
 
@@ -157,3 +161,130 @@ def test_temporary_names_are_retried_when_taken(home, monkeypatch):
         partial.file.write(b"data")
     assert (home / "a.bin").read_bytes() == b"data"
     assert (home / ".a.bin.0000.part").read_bytes() == b"someone else's"
+
+
+HOLD_LOCK = """
+import sys
+from pathlib import Path
+from plasmasds_utility import _files
+try:
+    with _files.locked(Path(sys.argv[1])):
+        print("locked", flush=True)
+        sys.stdin.read()
+except _files.FileInUseError:
+    print("in use", flush=True)
+"""
+
+
+@pytest.fixture
+def other_process():
+    """Start a process that takes the lock of a target and holds it until stopped.
+
+    Returns the process, or None if the lock was in use.
+    """
+    started = []
+
+    def start(target):
+        child = subprocess.Popen(
+            [sys.executable, "-c", HOLD_LOCK, str(target)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        started.append(child)
+        answer = child.stdout.readline()
+        assert answer in ("locked\n", "in use\n")
+        return child if answer == "locked\n" else None
+
+    yield start
+    for child in started:
+        child.kill()
+        child.wait()
+
+
+def test_lock_file_is_removed_on_release(home):
+    target = home / "a.bin"
+    with _files.locked(target):
+        assert _files.lock_path(target).exists()
+    assert list(home.iterdir()) == []
+
+
+def test_lock_held_by_another_process_is_refused(home, other_process):
+    target = home / "a.bin"
+    assert other_process(target) is not None
+    with pytest.raises(_files.FileInUseError, match="another process") as error:
+        with _files.locked(target):
+            pass
+    assert not isinstance(error.value, OSError)  # not a transfer failure to retry
+
+
+def test_lock_is_free_once_the_other_process_ends(home, other_process):
+    target = home / "a.bin"
+    child = other_process(target)
+    assert child is not None
+    child.kill()
+    child.wait()
+    with _files.locked(target):
+        pass
+    assert list(home.iterdir()) == []
+
+
+def test_lock_held_by_another_thread_is_refused(home, other_process):
+    target = home / "a.bin"
+    errors = []
+
+    def second():
+        try:
+            with _files.locked(target):
+                pass
+        except _files.FileInUseError as error:
+            errors.append(error)
+
+    with _files.locked(target):
+        thread = threading.Thread(target=second)
+        thread.start()
+        thread.join()
+        assert len(errors) == 1
+        # The refused attempt left the lock file alone: it is still locked.
+        assert other_process(target) is None
+
+
+@posix_only  # Windows cannot remove an open file
+def test_lock_is_taken_again_after_its_file_was_replaced(home, monkeypatch):
+    # A holder removes the lock file on release; whoever opened it just before
+    # must lock the file now at that path, not the removed one.
+    target = home / "a.bin"
+    path = _files.lock_path(target)
+    try_lock = _files._try_lock
+    calls = []
+
+    def replaced_first(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            path.unlink()
+            path.write_bytes(b"")
+        try_lock(fd)
+
+    monkeypatch.setattr(_files, "_try_lock", replaced_first)
+    with _files.locked(target):
+        assert len(calls) == 2
+        assert os.fstat(calls[1]).st_ino == path.stat().st_ino
+
+
+def test_file_system_without_locks_only_warns(home, monkeypatch, caplog):
+    def unsupported(fd):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(_files, "_try_lock", unsupported)
+    target = home / "a.bin"
+    with caplog.at_level(logging.WARNING, logger="plasmasds_utility"):
+        with _files.locked(target):
+            pass
+    assert "does not support locks" in caplog.text
+    assert list(home.iterdir()) == []
+
+
+def test_lock_in_an_unwritable_place_is_a_path_error(home):
+    with pytest.raises(PathError, match="cannot create the lock file"):
+        with _files.locked(home / "missing" / "a.bin"):
+            pass
