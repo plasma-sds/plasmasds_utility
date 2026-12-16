@@ -17,6 +17,10 @@ missing key, a key with a passphrase that is not in the agent) raise
 later calls fail at once instead of trying again; the messages say so. A file found
 missing on the server is remembered the same way, so asking again costs nothing.
 
+A download that fails or is interrupted keeps what it received in a partial file
+next to its target, named after the server file's size and modification time; the
+next attempt or call continues it (see :func:`download`).
+
 Uploads never replace a file on the server unless it is archived under another name
 first, and readers on the server always see either the complete old file or the
 complete new one.

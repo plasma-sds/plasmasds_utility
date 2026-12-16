@@ -466,6 +466,10 @@ class DataClient:
         public copy normally costs one question per file and process; use
         ``private=False`` to skip it, for example offline).
 
+        A private download that fails or is interrupted keeps what it received
+        in a partial file next to the local copy, and the next ``get`` of the
+        same server file continues it (see :meth:`remove_partial_files`).
+
         The environment variable ``PLASMASDS_SERVER_ACCESS`` limits which servers
         are contacted, for CI and machines without network:
 
@@ -507,8 +511,9 @@ class DataClient:
             the private server may not be contacted (``PLASMASDS_SERVER_ACCESS``).
         TransferError
             If the private server fails, other than by the fallbacks above, the
-            file is not on the servers that were tried, or a requested check of a
-            local copy cannot be done.
+            file is not on the servers that were tried, a requested check of a
+            local copy cannot be done, or another process is downloading the
+            same private file.
         ConfigError
             As for :meth:`client_dir`, if the configured SSH key is missing or
             unreadable, or if ``PLASMASDS_SERVER_ACCESS`` has another value than
