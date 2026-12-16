@@ -525,12 +525,22 @@ def _leftover_of(name):
     return None
 
 
+def _contains(outer, inner):
+    """Return whether the real path outer is inner or one of its parents."""
+    try:
+        return os.path.commonpath([outer, inner]) == outer
+    except ValueError:  # on different drives (Windows)
+        return False
+
+
 def remove_leftovers(directory, *, dry_run=False):
     """Remove the partial and lock files that interrupted downloads left behind.
 
     Looks below directory for ``.<name>.<size>-<mtime>.part`` files (see
     :func:`partial_path`) and empty ``.<name>.lock`` files (see
-    :func:`lock_path`), without following links to folders. For each target,
+    :func:`lock_path`). Links to folders are followed, as downloads go into
+    them, but each real folder is searched once, and a link to a folder that
+    contains directory (the home folder, say) is skipped. For each target,
     takes its lock without waiting: a target locked by a running download is
     skipped, and otherwise its partial files are removed, and then its lock
     file, while the lock is held. Nothing else
@@ -550,7 +560,14 @@ def remove_leftovers(directory, *, dry_run=False):
         The files removed (with ``dry_run``, found), sorted.
     """
     found = {}  # target -> its partial and lock files
-    for folder, _, names in os.walk(directory):
+    top = os.path.realpath(directory)
+    seen = set()
+    for folder, folders, names in os.walk(directory, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in seen or (real != top and _contains(real, top)):
+            folders[:] = []  # walked already, or a link to a parent folder
+            continue
+        seen.add(real)
         for name in names:
             target_name = _leftover_of(name)
             if target_name is None:

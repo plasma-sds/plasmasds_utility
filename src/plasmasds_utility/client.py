@@ -614,7 +614,9 @@ class DataClient:
         and the next download of that file continues it. This removes such
         files, and the lock files ``.<name>.lock`` that a process stopped
         mid-download may leave, everywhere below :meth:`client_dir`. Links to
-        folders are not followed. A file that a running download, in this or
+        folders are followed, as by :meth:`check_updates`: each real folder is
+        searched once, and a link to a folder that contains the client
+        directory is skipped. A file that a running download, in this or
         another process, is writing is skipped. Nothing else is touched.
 
         Parameters

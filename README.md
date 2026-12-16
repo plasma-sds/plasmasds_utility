@@ -148,7 +148,7 @@ data.remove_partial_files(dry_run=True)  # list them
 data.remove_partial_files()  # remove them; returns the files removed
 ```
 
-It looks everywhere below the client directory, skips the files of downloads still running, and touches nothing but partial and lock files.
+It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
 
 While a private file is downloaded, a lock file `.<name>.lock` next to it keeps other processes from downloading the same file.
 A second process gets a `TransferError` saying that another process is downloading the file, and can try again once it has finished.

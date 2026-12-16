@@ -466,11 +466,22 @@ def test_leftovers_of_a_missing_folder(home):
     assert _files.remove_leftovers(home / "missing") == []
 
 
-@posix_only
-def test_leftovers_behind_a_folder_link_are_not_touched(leftover_tree, home):
-    outside = home / "elsewhere"
-    outside.mkdir()
-    (outside / ".x.1-2.part").write_bytes(b"partial")
-    (leftover_tree / "link").symlink_to(outside)
+@posix_only  # links to folders need extra rights on Windows
+def test_leftovers_in_linked_folders_are_removed_once(leftover_tree, home):
+    # Data on another disk, linked in: downloads go there, and so do partials.
+    disk = home / "disk"
+    disk.mkdir()
+    (disk / ".x.1-2.part").write_bytes(b"partial")
+    (leftover_tree / "link").symlink_to(disk)
+    (leftover_tree / "a" / "again").symlink_to(disk)
+    removed = _files.remove_leftovers(leftover_tree)
+    assert len([p for p in removed if p.name == ".x.1-2.part"]) == 1
+    assert not (disk / ".x.1-2.part").exists()
+
+
+@posix_only  # links to folders need extra rights on Windows
+def test_link_to_a_parent_folder_is_not_searched(leftover_tree, home):
+    (home / ".x.1-2.part").write_bytes(b"outside the data folder")
+    (leftover_tree / "up").symlink_to(home)
     _files.remove_leftovers(leftover_tree)
-    assert (outside / ".x.1-2.part").exists()
+    assert (home / ".x.1-2.part").exists()
