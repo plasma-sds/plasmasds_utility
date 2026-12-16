@@ -44,6 +44,12 @@ Decisions already made (do not re-open them without an owner):
 - Notices (the first-get notice, the public-fallback summary at exit, the progress of transfers of 50 MB or more: a start line and a status line every minute) go to stderr and the log; `PLASMASDS_QUIET` keeps them in the log only.
   Warnings and errors always go to stderr.
   (Decided 2026-10-13 on #35 and #40.)
+- Interrupted downloads resume: private downloads over SFTP first, then uploads and public downloads, each built in, with no rsync.
+  A download writes to a partial file next to its target, named after the server file's size and mtime (`.<name>.<size>-<mtime>.part`), and a partial file for another version is stale and removed.
+  A lock file next to the target (`.<name>.lock`) keeps two processes from writing it; a second process stops with a clear error, and the lock ends with the process.
+  The partial file is written at explicit offsets and never truncated, so two writers stay consistent where the lock does not hold (network file systems).
+  `DataClient.remove_partial_files()` lists and removes leftover partial and lock files, skipping those of running downloads.
+  (Decided 2026-12-16 on #22.)
 - Failures are loud and specific: package-specific exception classes, messages that say where the failure happened, and a rotating log file.
 
 ### Commands
@@ -144,7 +150,9 @@ The review checks correctness first, then these four properties.
   - SSH host keys are verified; unknown hosts are rejected, never auto-accepted.
   - No secrets in code, packaged defaults, logs, exception messages, test fixtures or PR text.
   - Every connection and transfer has a timeout; retries are bounded with backoff.
-  - Downloads go to a temporary file in the target directory and are moved into place atomically; a failed transfer leaves no partial file behind.
+  - Downloads go to a partial file in the target directory, named after the server file's size and mtime, and are moved into place atomically when complete.
+    A failed or interrupted transfer keeps the partial file for the next attempt, which resumes it.
+    The target never holds a partial file.
   - Resolved paths stay inside their configured base, locally and on the server; a crafted key or name cannot climb out with `..` or an absolute path.
   - Public downloads use HTTPS where the server offers it.
 
