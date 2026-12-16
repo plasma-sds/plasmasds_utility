@@ -10,6 +10,11 @@ Until 1.0, a release that raises the second number (0.1 to 0.2) may change the i
 ### Added
 
 - In a terminal, the `WARNING` and `ERROR` prefixes printed to stderr are coloured yellow and red, also in Windows consoles, where the utility switches colour on; `NO_COLOR` turns this off, and notebooks and the log file stay plain ([#24](https://github.com/plasma-sds/plasmasds_utility/issues/24)).
+- Private downloads (SFTP) resume: a failed or interrupted download keeps what it received in a partial file next to the target, and the next attempt or `get()` continues it; a lock file keeps two processes from downloading the same file, and `DataClient.remove_partial_files()` removes partial files left behind ([#53](https://github.com/plasma-sds/plasmasds_utility/issues/53)).
+
+### Changed
+
+- A process that asks for a private file while another process downloads it gets a `TransferError` at once, instead of downloading the file a second time ([#53](https://github.com/plasma-sds/plasmasds_utility/issues/53)).
 
 ## [0.1.0] - 2026-10-15
 
