@@ -350,6 +350,34 @@ def test_partial_file_finished_by_someone_else_is_accepted(home):
     assert target.read_bytes() == BODY
 
 
+@posix_only  # Windows cannot move an open file
+def test_partial_file_moved_while_still_being_written_is_finished(home):
+    # Another writer, not kept out by the lock, moves the partial file into
+    # place halfway: the rest of this writer's data lands in the target.
+    target = home / "x.h5"
+    with _files.resuming(target, len(BODY), MTIME) as partial:
+        partial.file.write(BODY[:40000])
+        partial.file._file.flush()
+        path = _files.partial_path(target, len(BODY), MTIME)
+        os.utime(path, (MTIME, MTIME))
+        os.replace(path, target)
+        partial.file.write(BODY[40000:])
+    assert target.read_bytes() == BODY
+    assert target.stat().st_mtime == MTIME
+
+
+@posix_only  # Windows cannot move an open file
+def test_older_file_of_the_same_size_is_not_taken_for_the_result(home):
+    target = home / "x.h5"
+    with pytest.raises(PathError, match="removed by someone else"):
+        with _files.resuming(target, 3, MTIME) as partial:
+            partial.file.write(b"abc")
+            os.unlink(_files.partial_path(target, 3, MTIME))
+            target.write_bytes(b"old")
+            os.utime(target, (MTIME - 100, MTIME - 100))
+    assert target.read_bytes() == b"old"
+
+
 @posix_only  # Windows cannot move or remove an open file
 def test_partial_file_removed_by_someone_else_is_an_error(home):
     target = home / "x.h5"

@@ -391,11 +391,13 @@ def _is_complete(target, size, mtime):
     return status.st_size == size and int(status.st_mtime) == int(mtime)
 
 
-def _finish(partial, target, size, mtime):
+def _finish(partial, identity, target, size, mtime):
     """Give the complete partial file the server's mtime and move it over target.
 
     If the partial file is gone, another process (whose lock did not keep this
-    one out) finished it: then target must be complete.
+    one out) finished it. Then target must be complete: either the very file
+    this process wrote to (``identity``, its device and inode), whose mtime
+    the last writes changed again, or a file of this size and mtime.
     """
     try:
         actual = os.stat(partial).st_size
@@ -411,6 +413,11 @@ def _finish(partial, target, size, mtime):
             logger.warning("cannot set the modification time of %s: %s", target, error)
         os.replace(partial, target)
     except FileNotFoundError as error:
+        with contextlib.suppress(OSError):
+            status = os.stat(target)
+            if (status.st_dev, status.st_ino) == identity and status.st_size == size:
+                os.utime(target, (mtime, mtime))
+                return
         if not _is_complete(target, size, mtime):
             raise PathError(
                 f"cannot write {target}: {partial} was removed by someone else"
@@ -479,6 +486,7 @@ def resuming(target, size, mtime):
                 os.unlink(partial)
                 offset = 0
             fd = _open_at(partial)
+            opened = os.fstat(fd)
         except OSError as error:
             raise _local_error(target, error) from error
         try:
@@ -497,7 +505,7 @@ def resuming(target, size, mtime):
                 if os.stat(partial).st_size == 0:
                     os.unlink(partial)
             raise
-        _finish(partial, target, size, mtime)
+        _finish(partial, (opened.st_dev, opened.st_ino), target, size, mtime)
 
 
 def _leftover_of(name):
