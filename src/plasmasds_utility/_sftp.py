@@ -46,6 +46,8 @@ from plasmasds_utility.exceptions import (
     TransferError,
 )
 
+_BLOCK = 32768  # bytes per read, as paramiko's getfo
+
 
 class NotOnServerError(TransferError):
     """The file is not on the private server (a TransferError that is not retried)."""
@@ -247,9 +249,15 @@ def forget(settings):
 def download(
     settings, remote, target, *, use_cache=True, timeout=30, attempts=3, backoff=1.0
 ):
-    """Download a private file over SFTP to target.
+    """Download a private file over SFTP to target, resuming an interrupted one.
 
-    The local file gets the server's modification time.
+    The data goes to a partial file next to target, named after the size and
+    modification time of the server file (``.<name>.<size>-<mtime>.part``). A
+    failed or interrupted download keeps it, and the next download of the same
+    server file, in this attempt or a later call, continues it; a partial file
+    of another version is removed. When complete, the file gets the server's
+    modification time and is moved over target. A lock file next to target
+    (``.<name>.lock``) keeps two processes from downloading it at once.
 
     Parameters
     ----------
@@ -266,7 +274,8 @@ def download(
         Seconds to wait for the connection, the login and each read.
     attempts : int, default 3
         How many times to try. Connection errors, timeouts and truncated transfers
-        are retried with a new session; the failures below are not.
+        are retried with a new session, from where the last attempt stopped; the
+        failures below are not.
     backoff : float, default 1.0
         Seconds to wait before the second attempt; the wait doubles after each one.
 
@@ -283,8 +292,9 @@ def download(
         same server raise it again without connecting.
     TransferError
         If the file is not on the server (``NotOnServerError``; remembered until Python
-        restarts), access to it is denied, or the download still fails after the
-        last attempt.
+        restarts), access to it is denied, the download still fails after the
+        last attempt (the message names the partial file kept), or another
+        process is downloading the same file (``FileInUseError``).
     ConfigError
         If the configured SSH key is missing, or a host key setting is invalid.
     PathError
@@ -301,18 +311,42 @@ def download(
         attempts=attempts,
         backoff=backoff,
         use_cache=use_cache,
+        note=lambda: _kept_note(target),
     )
     _config.logger.info("downloaded %s to %s", remote, target)
     return target
 
 
-def _run(settings, remote, action, verb, *, timeout, attempts, backoff, use_cache):
+def _kept_note(target):
+    """Return the note on the partial file a failed download keeps, if any."""
+    kept = _files.partial_files(target)
+    if not kept:
+        return ""
+    return (
+        f"; the partial file {kept[0]} is kept, and the next download of this "
+        "file continues it"
+    )
+
+
+def _run(
+    settings,
+    remote,
+    action,
+    verb,
+    *,
+    timeout,
+    attempts,
+    backoff,
+    use_cache,
+    note=lambda: "",
+):
     """Call action(sftp) on a session for settings, with bounded retries.
 
     Opens or reuses the session, raises remembered failures at once, remembers
     new AuthErrors and NotOnServerError, and retries other connection failures with a
     new session. With ``use_cache`` false, a file remembered as missing is asked
-    for again. ``verb`` names the operation in messages. Returns the result of
+    for again. ``verb`` names the operation in messages; ``note()`` is added to
+    the message of the error after the last attempt. Returns the result of
     action.
     """
     if attempts < 1:
@@ -373,7 +407,7 @@ def _run(settings, remote, action, verb, *, timeout, attempts, backoff, use_cach
             time.sleep(backoff * 2 ** (attempt - 1))
     raise TransferError(
         f"cannot {verb} {remote} on {server[0]} after {attempts} "
-        f"attempt{'s' if attempts > 1 else ''}: {last_error}"
+        f"attempt{'s' if attempts > 1 else ''}: {last_error}{note()}"
     ) from last_error
 
 
@@ -912,37 +946,66 @@ def _server_file_error(remote, error):
     return None
 
 
+def _open_remote(sftp, remote):
+    """Open a server file for reading; a missing or forbidden one is not retried."""
+    try:
+        return sftp.open(str(remote), "rb")
+    except OSError as error:
+        problem = _server_file_error(remote, error)
+        if problem is None:
+            raise
+        raise problem from error
+
+
+def _version(file):
+    """Return (size, mtime) of an open server file, from the file itself.
+
+    Asked of the open file, not of its path, which a rename on the server could
+    point at another file meanwhile. SFTP gives the mtime in whole seconds.
+    """
+    attributes = file.stat()
+    return attributes.st_size, int(attributes.st_mtime)
+
+
 def _fetch(sftp, remote, target):
-    """Download one file over an open SFTP channel.
+    """Download one file over an open SFTP channel, resuming a partial file.
+
+    The partial file (see :func:`_files.resuming`) is named after the server
+    file's size and mtime, read from the open file. Data is read from the end
+    of the partial file on, and the file is checked again at the end, so a file
+    changed on the server during the transfer is not moved into place: the next
+    attempt finds a new version and starts it afresh.
 
     A missing or forbidden server file raises TransferError and local file problems
-    raise PathError; neither is retried. Other OSErrors are transfer failures.
+    raise PathError; neither is retried. Other OSErrors are transfer failures, after
+    which the partial file is kept for the next attempt.
     """
-    try:
-        attributes = sftp.stat(str(remote))
-    except OSError as error:
-        if _server_file_error(remote, error) is None:
-            raise
-        raise _server_file_error(remote, error) from error
-    _files.make_parent(target)  # only once the server has the file
-    with _files.writing(target) as partial:
-        try:
-            received = sftp.getfo(
-                str(remote),
-                partial.file,
+    with _open_remote(sftp, remote) as file:
+        size, mtime = _version(file)
+        _files.make_parent(target)  # only once the server has the file
+        with _files.resuming(target, size, mtime) as partial:
+            received = partial.offset
+            callback = _config.progress("downloading", remote, size, done=received)
+            if received < size:
+                file.seek(received)
                 # paramiko's default, unbounded prefetch: a bound makes it stop
                 # prefetching for good once its requests are all answered, and the
                 # rest of the file is then read block by block while the requests
                 # still sent pile up unread (#33). Unbounded, a 1.1 GB download
                 # needed 65 MB of memory.
-                callback=_config.progress("downloading", remote, attributes.st_size),
-            )
-        except OSError as error:  # opening the file can fail after stat worked
-            if _server_file_error(remote, error) is None:
-                raise
-            raise _server_file_error(remote, error) from error
-        if received != attributes.st_size:
-            raise ConnectionError(
-                f"transfer cut short: received {received} of {attributes.st_size} bytes"
-            )
-        partial.mtime = attributes.st_mtime
+                file.prefetch(size)
+            while received < size:
+                data = file.read(min(_BLOCK, size - received))
+                if not data:
+                    break
+                partial.file.write(data)
+                received += len(data)
+                callback(received, size)
+            if received != size:
+                raise ConnectionError(
+                    f"transfer cut short: received {received} of {size} bytes"
+                )
+            if _version(file) != (size, mtime):
+                raise ConnectionError(
+                    f"{remote} changed on the server during the transfer"
+                )

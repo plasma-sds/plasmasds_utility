@@ -496,7 +496,7 @@ def test_local_public_copy_asks_the_private_server_once(servers):
     place(client.local_path("a.h5", private=False), b"dummy")
     for _ in range(3):
         assert client.get("a.h5").read_bytes() == b"dummy"
-    assert servers.sftp.stats["private_html/renate-od/a.h5"] == 1
+    assert servers.sftp.opens["private_html/renate-od/a.h5"] == 1
 
 
 def test_get_falls_back_to_a_public_download(servers):

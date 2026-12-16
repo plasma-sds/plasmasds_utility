@@ -115,7 +115,7 @@ def test_missing_file_is_remembered(sftp_server, home):
     for _ in range(3):
         with pytest.raises(TransferError, match="is not on the private server"):
             download(home / "x.h5")
-    assert sftp_server.stats[str(REMOTE)] == 1  # asked once per process
+    assert sftp_server.opens[str(REMOTE)] == 1  # asked once per process
 
 
 def test_close_all_forgets_missing_files(sftp_server, home):
@@ -124,7 +124,7 @@ def test_close_all_forgets_missing_files(sftp_server, home):
     _sftp.close_all()
     with pytest.raises(TransferError):
         download(home / "x.h5")
-    assert sftp_server.stats[str(REMOTE)] == 2
+    assert sftp_server.opens[str(REMOTE)] == 2
 
 
 def test_missing_file_does_not_block_the_server(served, tmp_path, home):
@@ -155,7 +155,7 @@ def test_local_write_failure_is_a_path_error_not_retried(
     def refuse(*args, **kwargs):
         raise PermissionError("read-only directory")
 
-    monkeypatch.setattr(_files, "_create", refuse)
+    monkeypatch.setattr(_files, "_open_at", refuse)
     with pytest.raises(PathError, match=r"cannot write .*x\.h5: read-only"):
         download(home / "x.h5")
     assert served.connections == 1
@@ -170,7 +170,10 @@ def test_truncated_transfer_is_retried_then_reported(served, home, sleeps):
         download(target)
     assert "after 3 attempts" in str(error.value)
     assert target.read_bytes() == b"previous"
-    assert leftovers(home) == []
+    # What arrived is kept for the next download, and the message says where.
+    assert leftovers(home) == [".x.h5.22-1519422481.part"]
+    assert ".x.h5.22-1519422481.part is kept" in str(error.value)
+    assert (home / ".x.h5.22-1519422481.part").read_bytes() == b"private data"
     assert sleeps == [1.0, 2.0]
     assert served.connections == 3  # a new session for each attempt
 
@@ -561,3 +564,165 @@ def test_listdir_describes_a_link_by_its_target(served, tmp_path):
     listing = _sftp.listdir(_config.settings(), REMOTE.parent)
     assert listing["link.h5"] == listing["x.h5"] == (len(b"private data"), TIMESTAMP)
     assert "broken.h5" not in listing
+
+
+BODY = bytes(range(256)) * 400  # 102400 bytes: three full 32 kB blocks and a part
+CUTS = [0, 1, 32767, 32768, 32769, 65536, len(BODY) - 1, len(BODY)]
+
+
+def serve(tmp_path, body, mtime=TIMESTAMP):
+    """Put body on the server as REMOTE, with this mtime; return its path."""
+    path = tmp_path / "server" / Path(*REMOTE.parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def hidden(directory):
+    """Return the names of the partial and lock files below directory."""
+    return sorted(
+        p.name for p in directory.rglob(".*") if p.suffix in (".part", ".lock")
+    )
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_download_resumes_a_partial_file(sftp_server, tmp_path, home, cut):
+    serve(tmp_path, BODY)
+    target = home / "x.h5"
+    _files.partial_path(target, len(BODY), TIMESTAMP).write_bytes(BODY[:cut])
+    download(target)
+    assert target.read_bytes() == BODY
+    assert target.stat().st_mtime == TIMESTAMP
+    assert hidden(home) == []
+    reads = sftp_server.reads[str(REMOTE)]
+    assert all(offset >= cut for offset, _ in reads)  # resumed, not restarted
+    assert sum(length for _, length in reads) == len(BODY) - cut
+
+
+@pytest.mark.parametrize("cut", [1, 32768, 50000, len(BODY) - 1])
+def test_cut_transfer_keeps_a_prefix_that_the_next_download_completes(
+    sftp_server, tmp_path, home, sleeps, cut
+):
+    serve(tmp_path, BODY)
+    sftp_server.cut[str(REMOTE)] = cut
+    target = home / "x.h5"
+    target.write_bytes(b"previous")
+    with pytest.raises(TransferError) as error:
+        download(target, attempts=1)
+    assert target.read_bytes() == b"previous"  # never a partial file
+    # Data may still be in flight when the connection drops: whatever arrived
+    # is kept (an empty file is not), and the message names it.
+    kept = list(home.glob(".x.h5.*.part"))
+    if kept:
+        assert f"{kept[0]} is kept" in str(error.value)
+    assert all(BODY.startswith(path.read_bytes()) for path in kept)
+    assert all(path.stat().st_size > 0 for path in kept)
+    download(target)
+    assert target.read_bytes() == BODY
+    assert hidden(home) == []
+    second = sftp_server.reads[str(REMOTE)][-1:]
+    assert second and second[0][0] + second[0][1] == len(BODY)
+
+
+def test_retried_attempt_resumes_where_the_last_one_stopped(
+    sftp_server, tmp_path, home, sleeps
+):
+    serve(tmp_path, BODY)
+    sftp_server.cut[str(REMOTE)] = 50000
+    sessions = []
+    sftp_server.on_read = lambda path, offset: sessions.append(
+        (sftp_server.connections, offset)
+    )
+    download(home / "x.h5")
+    assert (home / "x.h5").read_bytes() == BODY
+    assert sleeps == [1.0]
+    assert min(offset for session, offset in sessions if session == 2) > 0
+
+
+def test_partial_file_of_a_changed_server_file_is_discarded(
+    sftp_server, tmp_path, home
+):
+    old = os.urandom(len(BODY))
+    target = home / "x.h5"
+    stale = _files.partial_path(target, len(old), TIMESTAMP - 10)
+    stale.write_bytes(old[:50000])
+    serve(tmp_path, BODY)  # same size, another mtime
+    download(target)
+    assert target.read_bytes() == BODY
+    assert hidden(home) == []
+
+
+def test_file_changed_during_the_transfer_is_not_mixed(
+    sftp_server, tmp_path, home, sleeps
+):
+    path = serve(tmp_path, BODY)
+    new = os.urandom(len(BODY))
+
+    def overwrite(remote, offset):
+        if offset >= 32768 and sftp_server.on_read is overwrite:
+            sftp_server.on_read = None
+            with open(path, "r+b") as file:  # in place: the open file sees it
+                file.write(new)
+            os.utime(path, (TIMESTAMP + 10, TIMESTAMP + 10))
+
+    sftp_server.on_read = overwrite
+    target = home / "x.h5"
+    download(target)
+    assert target.read_bytes() == new
+    assert target.stat().st_mtime == TIMESTAMP + 10
+    assert hidden(home) == []
+    assert sleeps == [1.0]
+
+
+def test_interrupted_download_keeps_its_partial_file(
+    sftp_server, tmp_path, home, monkeypatch
+):
+    serve(tmp_path, BODY)
+    progress = _config.progress
+
+    def interrupt_after_first_block(verb, name, total, done=0):
+        def callback(received, total=None):
+            if received > done:
+                raise KeyboardInterrupt
+
+        progress(verb, name, total, done)
+        return callback
+
+    monkeypatch.setattr(_config, "progress", interrupt_after_first_block)
+    target = home / "x.h5"
+    with pytest.raises(KeyboardInterrupt):
+        download(target)
+    assert not target.exists()
+    (partial,) = home.glob(".x.h5.*.part")
+    kept = partial.read_bytes()
+    assert kept and BODY.startswith(kept)
+    assert not _files.lock_path(target).exists()
+    monkeypatch.setattr(_config, "progress", progress)
+    download(target)
+    assert target.read_bytes() == BODY
+    assert min(o for o, _ in sftp_server.reads[str(REMOTE)][-1:]) >= len(kept)
+
+
+def test_resumed_download_says_where_it_resumes(
+    sftp_server, tmp_path, home, monkeypatch, capsys
+):
+    monkeypatch.setattr(_config, "_PROGRESS_SIZE", 1)
+    body = os.urandom(3 * 1_000_000)
+    serve(tmp_path, body)
+    target = home / "x.h5"
+    _files.partial_path(target, len(body), TIMESTAMP).write_bytes(body[:2_000_000])
+    download(target)
+    assert target.read_bytes() == body
+    assert f"downloading {REMOTE} (3 MB), resuming from 2 MB" in capsys.readouterr().err
+
+
+def test_download_by_another_process_is_refused_at_once(
+    served, home, sleeps, other_process
+):
+    target = home / "x.h5"
+    assert other_process(target) is not None
+    with pytest.raises(_files.FileInUseError, match="another process"):
+        download(target)
+    assert sleeps == []
+    assert not target.exists()
