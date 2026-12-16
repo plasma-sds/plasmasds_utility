@@ -311,3 +311,188 @@ def writing(target):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
         raise
+
+
+def partial_path(target, size, mtime):
+    """Return the partial file of target for one server version.
+
+    ``.<name>.<size>-<mtime>.part`` next to target, from the size and the
+    modification time (whole seconds) of the server file, so a later download
+    of the same server file finds it, and one of a changed file does not.
+    """
+    return target.parent / f".{target.name}.{size}-{int(mtime)}.part"
+
+
+def _is_version(text):
+    """Return whether text is the middle of a partial file name of a target."""
+    size, dash, mtime = text.partition("-")
+    if dash:  # <size>-<mtime>
+        return size.isascii() and size.isdigit() and mtime.isascii() and mtime.isdigit()
+    # <8 hex digits>: a temporary file of writing(), as downloads used before.
+    return len(text) == 8 and all(c in "0123456789abcdef" for c in text)
+
+
+def partial_files(target):
+    """Return the partial files of target that exist, for any server version.
+
+    Read from the right, so the partial files of another target whose name
+    starts with this one's (``x.h5`` next to ``x``) are not included.
+
+    Parameters
+    ----------
+    target : pathlib.Path
+        The file the partial files are for.
+
+    Returns
+    -------
+    list of pathlib.Path
+        Sorted; empty if the directory does not exist.
+    """
+    prefix = f".{target.name}."
+    try:
+        names = os.listdir(target.parent)
+    except FileNotFoundError:
+        return []
+    return sorted(
+        target.parent / name
+        for name in names
+        if name.startswith(prefix)
+        and name.endswith(".part")
+        and _is_version(name[len(prefix) : -len(".part")])
+    )
+
+
+class _Resume:
+    """The partial file being written, and where writing starts."""
+
+    def __init__(self, file, offset):
+        self.file = file
+        self.offset = offset
+
+
+def _open_at(path):
+    """Open path for writing without truncating it, creating it if needed.
+
+    Created with mode ``0o666``, as in :func:`_create` (#25). Not in append
+    mode: data is written at the offset the caller seeks to.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    return os.open(path, flags, 0o666)
+
+
+def _is_complete(target, size, mtime):
+    """Return whether target has this size and modification time."""
+    try:
+        status = os.stat(target)
+    except FileNotFoundError:
+        return False
+    return status.st_size == size and int(status.st_mtime) == int(mtime)
+
+
+def _finish(partial, target, size, mtime):
+    """Give the complete partial file the server's mtime and move it over target.
+
+    If the partial file is gone, another process (whose lock did not keep this
+    one out) finished it: then target must be complete.
+    """
+    try:
+        actual = os.stat(partial).st_size
+        if actual != size:
+            raise PathError(
+                f"cannot write {target}: {partial} has {actual} bytes, expected {size}"
+            )
+        try:
+            os.utime(partial, (mtime, mtime))
+        except FileNotFoundError:
+            raise
+        except OSError as error:
+            logger.warning("cannot set the modification time of %s: %s", target, error)
+        os.replace(partial, target)
+    except FileNotFoundError as error:
+        if not _is_complete(target, size, mtime):
+            raise PathError(
+                f"cannot write {target}: {partial} was removed by someone else"
+            ) from error
+    except OSError as error:
+        raise _local_error(target, error) from error
+
+
+@contextlib.contextmanager
+def resuming(target, size, mtime):
+    """Write target through a partial file that a failed attempt keeps.
+
+    Holds the lock of target (see :func:`locked`) for the whole block. The
+    partial file is named after the server version (see :func:`partial_path`);
+    partial files of target for other versions are removed, and so is one
+    larger than ``size``. The block gets the partial file opened at its
+    current end, which is where writing continues.
+
+    When the block ends normally, the partial file must have ``size`` bytes: it
+    gets ``mtime`` and is moved over target with :func:`os.replace`. If the block
+    raises, the partial file is kept for the next attempt (unless it is empty)
+    and target is left unchanged.
+
+    The partial file is written only at explicit offsets and never truncated,
+    so two writers of the same server version write the same bytes in the same
+    places even when the lock does not keep them apart (see :func:`locked`).
+
+    A failure to set the timestamp only logs a warning. Every other local
+    failure raises :class:`PathError`, which download retries do not catch.
+
+    Parameters
+    ----------
+    target : pathlib.Path
+        The file to write. Its directory must exist (see :func:`make_parent`).
+    size : int
+        The size of the server file, in bytes.
+    mtime : int
+        The modification time of the server file, in whole seconds.
+
+    Yields
+    ------
+    object
+        With attributes ``file`` (with ``write`` and ``tell``), positioned at
+        ``offset``, and ``offset``, the number of bytes already there.
+
+    Raises
+    ------
+    FileInUseError
+        If another process or thread is writing target.
+    PathError
+        If the partial file cannot be created, written or moved into place.
+    """
+    with locked(target):
+        partial = partial_path(target, size, mtime)
+        try:
+            for path in partial_files(target):
+                if path != partial:
+                    logger.info("removing %s: the server file has changed", path)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+            try:
+                offset = os.stat(partial).st_size
+            except FileNotFoundError:
+                offset = 0
+            if offset > size:
+                os.unlink(partial)
+                offset = 0
+            fd = _open_at(partial)
+        except OSError as error:
+            raise _local_error(target, error) from error
+        try:
+            with os.fdopen(fd, "wb") as file:
+                try:
+                    file.seek(offset)
+                except OSError as error:
+                    raise _local_error(target, error) from error
+                yield _Resume(_LocalFile(file, target), offset)
+                try:
+                    file.flush()
+                except OSError as error:
+                    raise _local_error(target, error) from error
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if os.stat(partial).st_size == 0:
+                    os.unlink(partial)
+            raise
+        _finish(partial, target, size, mtime)

@@ -288,3 +288,137 @@ def test_lock_in_an_unwritable_place_is_a_path_error(home):
     with pytest.raises(PathError, match="cannot create the lock file"):
         with _files.locked(home / "missing" / "a.bin"):
             pass
+
+
+BODY = bytes(range(256)) * 300  # 76800 bytes: more than two 32 kB blocks
+MTIME = 1519422481
+CUTS = [0, 1, 32767, 32768, 32769, 65536, len(BODY) - 1, len(BODY)]
+
+
+def resume(target, body=BODY, mtime=MTIME):
+    """Complete target from its partial file, writing the rest of body."""
+    with _files.resuming(target, len(body), mtime) as partial:
+        offset = partial.offset
+        partial.file.write(body[offset:])
+    return offset
+
+
+def test_partial_file_is_named_after_the_server_version(home):
+    path = _files.partial_path(home / "x.h5", 76800, 1519422481.0)
+    assert path == home / ".x.h5.76800-1519422481.part"
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_resumed_file_is_the_server_file(home, cut):
+    target = home / "x.h5"
+    _files.partial_path(target, len(BODY), MTIME).write_bytes(BODY[:cut])
+    assert resume(target) == cut
+    assert target.read_bytes() == BODY
+    assert target.stat().st_mtime == MTIME
+    assert list(home.iterdir()) == [target]  # no partial or lock file left
+
+
+def test_partial_file_larger_than_the_server_file_is_discarded(home):
+    target = home / "x.h5"
+    _files.partial_path(target, len(BODY), MTIME).write_bytes(BODY + b"extra")
+    assert resume(target) == 0
+    assert target.read_bytes() == BODY
+
+
+def test_partial_files_of_other_versions_are_removed(home):
+    target = home / "x.h5"
+    stale = [
+        _files.partial_path(target, len(BODY), MTIME - 1),  # same size, older
+        _files.partial_path(target, 5, MTIME),
+        home / ".x.h5.0a1b2c3d.part",  # a temporary name of earlier versions
+    ]
+    for path in stale:
+        path.write_bytes(b"other version" * 10)
+    assert resume(target) == 0
+    assert target.read_bytes() == BODY
+    assert list(home.iterdir()) == [target]
+
+
+def test_partial_files_of_a_longer_name_are_not_touched(home):
+    # .x.h5.<size>-<mtime>.part belongs to x.h5, not to x.
+    other = _files.partial_path(home / "x.h5", 10, MTIME)
+    other.write_bytes(b"x.h5 data")
+    (home / ".x.backup.part").write_bytes(b"not a partial file of x")
+    resume(home / "x")
+    assert other.read_bytes() == b"x.h5 data"
+    assert (home / ".x.backup.part").exists()
+
+
+def test_failure_keeps_the_partial_file_and_the_target(home):
+    target = home / "x.h5"
+    target.write_bytes(b"old")
+    with pytest.raises(RuntimeError), _files.resuming(target, len(BODY), MTIME) as p:
+        p.file.write(BODY[:1000])
+        raise RuntimeError("interrupted")
+    assert target.read_bytes() == b"old"
+    partial = _files.partial_path(target, len(BODY), MTIME)
+    assert partial.read_bytes() == BODY[:1000]
+    assert not _files.lock_path(target).exists()
+    assert resume(target) == 1000  # the next attempt continues it
+    assert target.read_bytes() == BODY
+
+
+def test_failure_before_any_data_leaves_nothing(home):
+    target = home / "x.h5"
+    with pytest.raises(KeyboardInterrupt), _files.resuming(target, 10, MTIME):
+        raise KeyboardInterrupt
+    assert list(home.iterdir()) == []
+
+
+def test_incomplete_partial_file_is_not_moved_into_place(home):
+    target = home / "x.h5"
+    with pytest.raises(PathError, match="has 3 bytes, expected 10"):
+        with _files.resuming(target, 10, MTIME) as partial:
+            partial.file.write(b"abc")
+    assert not target.exists()
+
+
+@posix_only  # Windows cannot move or remove an open file
+def test_partial_file_finished_by_someone_else_is_accepted(home):
+    # Without a working lock, another process may move the partial file first.
+    target = home / "x.h5"
+    with _files.resuming(target, len(BODY), MTIME) as partial:
+        partial.file.write(BODY)
+        partial.file._file.flush()
+        path = _files.partial_path(target, len(BODY), MTIME)
+        os.utime(path, (MTIME, MTIME))
+        os.replace(path, target)
+    assert target.read_bytes() == BODY
+
+
+@posix_only  # Windows cannot move or remove an open file
+def test_partial_file_removed_by_someone_else_is_an_error(home):
+    target = home / "x.h5"
+    with pytest.raises(PathError, match="removed by someone else"):
+        with _files.resuming(target, 3, MTIME) as partial:
+            partial.file.write(b"abc")
+            os.unlink(_files.partial_path(target, 3, MTIME))
+    assert not target.exists()
+
+
+def test_resuming_refuses_a_target_locked_elsewhere(home, other_process):
+    target = home / "x.h5"
+    partial = _files.partial_path(target, len(BODY), MTIME)
+    partial.write_bytes(BODY[:10])
+    assert other_process(target) is not None
+    with pytest.raises(_files.FileInUseError):
+        resume(target)
+    assert partial.read_bytes() == BODY[:10]  # not touched
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("umask", "mode"), [(0o022, 0o644), (0o002, 0o664), (0o027, 0o640)]
+)
+def test_resumed_files_get_the_mode_of_any_new_file(home, umask, mode):
+    previous = os.umask(umask)
+    try:
+        resume(home / "x.h5")
+    finally:
+        os.umask(previous)
+    assert mode_of(home / "x.h5") == mode
