@@ -715,6 +715,40 @@ def test_file_changed_during_the_transfer_is_not_mixed(
     assert sleeps == [1.0]
 
 
+def drop_from_fstat(monkeypatch, name):
+    """Make the server's replies about an open file leave out one attribute."""
+    stat = paramiko.SFTPFile.stat
+
+    def without(self):
+        attributes = stat(self)
+        setattr(attributes, name, None)
+        return attributes
+
+    monkeypatch.setattr(paramiko.SFTPFile, "stat", without)
+
+
+def test_server_without_mtimes_still_downloads(
+    sftp_server, tmp_path, home, monkeypatch
+):
+    serve(tmp_path, BODY)
+    drop_from_fstat(monkeypatch, "st_mtime")
+    target = home / "x.h5"
+    download(target)
+    assert target.read_bytes() == BODY
+    assert hidden(home) == []
+
+
+def test_server_without_sizes_is_a_transfer_error_not_retried(
+    sftp_server, tmp_path, home, monkeypatch, sleeps
+):
+    serve(tmp_path, BODY)
+    drop_from_fstat(monkeypatch, "st_size")
+    with pytest.raises(TransferError, match="no size"):
+        download(home / "x.h5")
+    assert sftp_server.connections == 1
+    assert sleeps == []
+
+
 def test_last_attempt_on_a_changed_file_promises_no_resume(sftp_server, tmp_path, home):
     path = serve(tmp_path, BODY)
 

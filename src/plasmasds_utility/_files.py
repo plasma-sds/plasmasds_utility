@@ -44,6 +44,7 @@ _CONTENDED = (
     else {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 )
 _UNSUPPORTED = {errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP}
+_NAME_MAX = 255  # bytes in a file name, on most file systems
 
 
 def lock_path(target):
@@ -526,8 +527,11 @@ def resuming(target, size, mtime):
         The file to write. Its directory must exist (see :func:`make_parent`).
     size : int
         The size of the server file, in bytes.
-    mtime : int
-        The modification time of the server file, in whole seconds.
+    mtime : int or None
+        The modification time of the server file, in whole seconds. None
+        (unknown), or a partial file name longer than a file system allows,
+        writes target through :func:`writing` from the start, still under the
+        lock: then ``offset`` is 0 and ``path`` None.
 
     Yields
     ------
@@ -544,6 +548,13 @@ def resuming(target, size, mtime):
     PathError
         If the partial file cannot be created, written or moved into place.
     """
+    if mtime is None or len(os.fsencode(partial_path(target, size, mtime).name)) > (
+        _NAME_MAX
+    ):
+        with locked(target), writing(target) as written:
+            written.mtime = mtime
+            yield _Resume(written.file, 0, None)
+        return
     with locked(target):
         partial = partial_path(target, size, mtime)
         try:

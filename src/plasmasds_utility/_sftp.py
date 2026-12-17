@@ -328,7 +328,7 @@ def _kept_note(opened):
     Only the partial file of the server version the last attempt to open the
     server file found is named, and only if it is still there.
     """
-    if not opened or not opened[-1].exists():
+    if not opened or opened[-1] is None or not opened[-1].exists():
         return ""
     return (
         f"; the partial file {opened[-1]} is kept, and the next download of this "
@@ -965,13 +965,18 @@ def _open_remote(sftp, remote):
         raise problem from error
 
 
-def _version(file):
+def _version(file, remote):
     """Return (size, mtime) of an open server file, from the file itself.
 
     Asked of the open file, not of its path, which a rename on the server could
-    point at another file meanwhile. SFTP gives the mtime in whole seconds.
+    point at another file meanwhile. SFTP gives the mtime in whole seconds; it
+    is None if the server gives none. A missing size raises TransferError.
     """
     attributes = file.stat()
+    if attributes.st_size is None:
+        raise TransferError(f"the server gives no size for {remote}")
+    if attributes.st_mtime is None:
+        return attributes.st_size, None
     return attributes.st_size, int(attributes.st_mtime)
 
 
@@ -988,10 +993,11 @@ def _fetch(sftp, remote, target, opened):
     raise PathError; neither is retried. Other OSErrors are transfer failures, after
     which the partial file is kept for the next attempt, unless the server file
     changed during the transfer: then the partial file holds bytes of two
-    versions and is removed. The partial file written to is appended to opened.
+    versions and is removed. The partial file written to (None for a download
+    that cannot resume, see :func:`_files.resuming`) is appended to opened.
     """
     with _open_remote(sftp, remote) as file:
-        size, mtime = _version(file)
+        size, mtime = _version(file, remote)
         _files.make_parent(target)  # only once the server has the file
         with _files.resuming(target, size, mtime) as partial:
             opened.append(partial.path)
@@ -1012,7 +1018,7 @@ def _fetch(sftp, remote, target, opened):
                 partial.file.write(data)
                 received += len(data)
                 callback(received, size)
-            if _version(file) != (size, mtime):
+            if _version(file, remote) != (size, mtime):
                 partial.discard()
                 raise ConnectionError(
                     f"{remote} changed on the server during the transfer"

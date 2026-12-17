@@ -462,6 +462,32 @@ def test_read_only_leftovers_of_another_user_do_not_block_resuming(home):
     assert _files.partial_files(target) == []
 
 
+@pytest.mark.parametrize(
+    "name, mtime",
+    [("a.bin", None), ("n" * 240, 1519422481)],
+    ids=["unknown_mtime", "long_name"],
+)
+def test_download_that_cannot_resume_writes_atomically(home, name, mtime):
+    # No partial file name to resume from (the mtime is unknown, or the name
+    # with it is too long): written from the start, and a failure leaves the
+    # target and no partial file.
+    target = home / name
+    target.write_bytes(b"old")
+    with pytest.raises(RuntimeError):
+        with _files.resuming(target, 10, mtime) as resumed:
+            resumed.file.write(b"01234")
+            raise RuntimeError
+    assert target.read_bytes() == b"old"
+    assert [p.name for p in home.iterdir()] == [name]
+    with _files.resuming(target, 10, mtime) as resumed:
+        assert resumed.offset == 0
+        resumed.file.write(b"0123456789")
+    assert target.read_bytes() == b"0123456789"
+    assert [p.name for p in home.iterdir()] == [name]
+    if mtime is not None:
+        assert target.stat().st_mtime == mtime
+
+
 def test_resuming_refuses_a_target_locked_elsewhere(home, other_process):
     target = home / "x.h5"
     partial = _files.partial_path(target, len(BODY), MTIME)
