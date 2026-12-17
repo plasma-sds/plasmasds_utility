@@ -715,6 +715,24 @@ def test_file_changed_during_the_transfer_is_not_mixed(
     assert sleeps == [1.0]
 
 
+def test_last_attempt_on_a_changed_file_promises_no_resume(sftp_server, tmp_path, home):
+    path = serve(tmp_path, BODY)
+
+    def overwrite(remote, offset):
+        if offset >= 32768 and sftp_server.on_read is overwrite:
+            sftp_server.on_read = None
+            with open(path, "r+b") as file:
+                file.write(os.urandom(len(BODY)))
+            os.utime(path, (TIMESTAMP + 10, TIMESTAMP + 10))
+
+    sftp_server.on_read = overwrite
+    target = home / "x.h5"
+    with pytest.raises(TransferError, match="changed on the server") as error:
+        download(target, attempts=1)
+    assert "is kept" not in str(error.value)
+    assert hidden(home) == []
+
+
 def test_interrupted_download_keeps_its_partial_file(
     sftp_server, tmp_path, home, monkeypatch
 ):

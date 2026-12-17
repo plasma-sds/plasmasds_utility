@@ -306,28 +306,32 @@ def download(
     ValueError
         If ``attempts`` is less than 1.
     """
+    opened = []  # the partial files the attempts wrote to
     _run(
         settings,
         remote,
-        lambda sftp: _fetch(sftp, remote, target),
+        lambda sftp: _fetch(sftp, remote, target, opened),
         "download",
         timeout=timeout,
         attempts=attempts,
         backoff=backoff,
         use_cache=use_cache,
-        note=lambda: _kept_note(target),
+        note=lambda: _kept_note(opened),
     )
     _config.logger.info("downloaded %s to %s", remote, target)
     return target
 
 
-def _kept_note(target):
-    """Return the note on the partial file a failed download keeps, if any."""
-    kept = _files.partial_files(target)
-    if not kept:
+def _kept_note(opened):
+    """Return the note on the partial file a failed download keeps, if any.
+
+    Only the partial file of the server version the last attempt to open the
+    server file found is named, and only if it is still there.
+    """
+    if not opened or not opened[-1].exists():
         return ""
     return (
-        f"; the partial file {kept[0]} is kept, and the next download of this "
+        f"; the partial file {opened[-1]} is kept, and the next download of this "
         "file continues it"
     )
 
@@ -971,7 +975,7 @@ def _version(file):
     return attributes.st_size, int(attributes.st_mtime)
 
 
-def _fetch(sftp, remote, target):
+def _fetch(sftp, remote, target, opened):
     """Download one file over an open SFTP channel, resuming a partial file.
 
     The partial file (see :func:`_files.resuming`) is named after the server
@@ -984,12 +988,13 @@ def _fetch(sftp, remote, target):
     raise PathError; neither is retried. Other OSErrors are transfer failures, after
     which the partial file is kept for the next attempt, unless the server file
     changed during the transfer: then the partial file holds bytes of two
-    versions and is removed.
+    versions and is removed. The partial file written to is appended to opened.
     """
     with _open_remote(sftp, remote) as file:
         size, mtime = _version(file)
         _files.make_parent(target)  # only once the server has the file
         with _files.resuming(target, size, mtime) as partial:
+            opened.append(partial.path)
             received = partial.offset
             callback = _config.progress("downloading", remote, size, done=received)
             if received < size:
