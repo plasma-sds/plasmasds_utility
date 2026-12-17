@@ -22,6 +22,7 @@ from plasmasds_utility import (
     AlreadyOnServerError,
     DataClient,
     _config,
+    _files,
     _https,
     _paths,
     _sftp,
@@ -75,6 +76,26 @@ def test_private_download_from_the_data_server(home):
     assert client.check_updates() == [path]
     assert path.stat().st_size == 21
     assert path.stat().st_mtime == server_mtime
+
+
+@pytest.mark.private
+def test_private_download_resumes_from_a_partial_file(home):
+    if not SSH_KEY:
+        pytest.skip("set PLASMASDS_TEST_SSH_KEY to a key for the private data server")
+    plasmasds_utility.set_ssh_key(SSH_KEY)
+    client = DataClient("renate-od", working_dir=home / "data")
+    path = client.get(PRIVATE_KEY, private=True)
+    body, mtime = path.read_bytes(), int(path.stat().st_mtime)
+    # What an interrupted download of the same server file leaves: the first
+    # bytes, under the partial name. The real server must serve the rest.
+    partial = _files.partial_path(path, len(body), mtime)
+    partial.write_bytes(body[:7])
+    path.unlink()
+    assert client.get(PRIVATE_KEY, private=True) == path
+    assert path.read_bytes() == body
+    assert int(path.stat().st_mtime) == mtime
+    assert not partial.exists()
+    assert client.remove_partial_files(dry_run=True) == []
 
 
 @pytest.fixture

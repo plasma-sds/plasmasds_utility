@@ -1,10 +1,12 @@
 """A minimal SFTP server for the tests, serving files from a local directory.
 
 Paths from the client are taken relative to that directory, like an SSH user's home.
-It accepts one user with one public key, counts connections, stat requests and
-directory listings, and can be told to drop the first connections, to deny access to
-paths (or only opening them), or to report a larger size than a file has (which
-makes a download look truncated).
+It accepts one user with one public key, counts connections, stat requests, opened
+files and directory listings, records the reads of each file, and can be told to
+drop the first connections, to deny access to paths (or only opening them), to
+report a larger size than a file has (which makes a download look truncated), to
+drop the connection once a file has been read up to a given byte, or to call a
+function before each read.
 
 Uploads are supported like OpenSSH's server does them: writing files, creating
 directories, changing modes, ``rename`` (which refuses an existing target),
@@ -44,7 +46,27 @@ class _Interface(paramiko.ServerInterface):
 class _Handle(SFTPHandle):
     def stat(self):
         file = getattr(self, "readfile", None) or self.writefile
-        return SFTPAttributes.from_stat(os.fstat(file.fileno()))
+        attributes = SFTPAttributes.from_stat(os.fstat(file.fileno()))
+        attributes.st_size += self.stub.extra_size.get(self.remote, 0)
+        return attributes
+
+    def read(self, offset, length):
+        if self.stub.on_read is not None:
+            self.stub.on_read(self.remote, offset)
+        if getattr(self, "cut_off", False):  # requests already queued at the cut
+            return paramiko.SFTP_FAILURE
+        cut = self.stub.cut.get(self.remote)
+        if cut is not None:
+            if offset >= cut:
+                del self.stub.cut[self.remote]
+                self.cut_off = True
+                self.stub.drop_connections()
+                return paramiko.SFTP_FAILURE
+            length = min(length, cut - offset)
+        data = super().read(offset, length)
+        if isinstance(data, bytes) and data:
+            self.stub.reads[self.remote].append((offset, len(data)))
+        return data
 
 
 class _Server(SFTPServer):
@@ -132,6 +154,8 @@ class _SFTP(SFTPServerInterface):
 
     def open(self, path, flags, attr):
         writing = flags & (os.O_WRONLY | os.O_RDWR)
+        if not writing:
+            self.stub.opens[path] += 1
         if path in self.stub.denied or (not writing and path in self.stub.denied_open):
             return paramiko.SFTP_PERMISSION_DENIED
         if writing:
@@ -145,6 +169,8 @@ class _SFTP(SFTPServerInterface):
             return SFTPServer.convert_errno(error.errno)
         handle = _Handle(flags)
         handle.filename = self._local(path)
+        handle.stub = self.stub
+        handle.remote = path
         if writing:
             handle.writefile = file
         else:
@@ -190,6 +216,10 @@ class StubSFTPServer:
         self.denied = set()
         self.denied_open = set()  # stat works, open is refused
         self.stats = collections.Counter()  # stat requests per path
+        self.opens = collections.Counter()  # files opened for reading, per path
+        self.reads = collections.defaultdict(list)  # path -> [(offset, length)]
+        self.cut = {}  # path -> byte after which reading it drops the connection, once
+        self.on_read = None  # called with (path, offset) before each read
         self.listings = collections.Counter()  # directory listings per path
         self.extra_size = {}
         self.operations = collections.Counter()  # upload operations by name

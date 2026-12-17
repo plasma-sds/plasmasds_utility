@@ -82,7 +82,7 @@ It returns the first of these it finds:
 
 A local private copy is returned straight away, without contacting a server.
 A local public copy is returned once the private server has been asked for the file, at most once per file and session, because private data comes first; `private=False` skips that; on a machine without network, set `PLASMASDS_SERVER_ACCESS=local` (see [Using it in a client package](https://github.com/plasma-sds/plasmasds_utility#using-it-in-a-client-package)).
-Downloads are written to a temporary file and moved into place only when complete, and the local file keeps the server's modification time.
+Downloads are written to a partial file next to the target and moved into place only when complete, and the local file keeps the server's modification time.
 
 To choose the source, pass `private`:
 
@@ -135,8 +135,33 @@ plasmasds_utility: downloading private_html/bolometer/aug-axuv/raytransfer/raytr
 On Windows the command is `Get-Content -Wait -Tail 20 '<log file>'`, in PowerShell.
 The log also gets a line every 10 %.
 A transfer that stops receiving data fails after 30 seconds without data and is tried again, with a warning.
-A transfer that fails starts again from the beginning, up to three times; resuming is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
-Processes that ask for the same missing file at the same time each download it, so when many processes run in parallel, get the files they need once before starting them.
+A private download (SFTP) that fails is tried again up to three times, and each attempt continues where the last one stopped.
+If it still fails, or is interrupted (Ctrl-C, or a job stopped at its time limit), what arrived is kept in a partial file next to the target, `.<name>.<size>-<mtime>.part`, named after the size and modification time of the server file; the error message names it.
+The next `get` of that file continues it.
+If the server file has changed since, the partial file is removed and the download starts again from the beginning.
+The same happens when it changes during a transfer that runs to the end.
+A transfer cut short after such a change keeps a partial file that mixes both versions; it is continued only if the server gets the old version back with the same size and modification time.
+A change that keeps both the size and the modification time to the second cannot be told apart, so the partial file of the old version is then continued.
+Files whose name is too long for the partial file name (longer than 224 to 236 bytes, depending on the size of the file), and files on a server that gives no modification time, are downloaded from the beginning each time.
+A public download (HTTPS) that fails starts again from the beginning, up to three times; resuming it is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
+
+Partial files of files no longer needed stay until they are removed:
+
+```python
+data.remove_partial_files(dry_run=True)  # list them
+data.remove_partial_files()  # remove them; returns the files removed
+```
+
+It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
+A lock file is always empty, so a file with content under that name is left alone.
+
+While a private file is downloaded, a lock file `.<name>.lock` next to it keeps other processes from downloading the same file.
+A second process gets a `TransferError` saying that another process is downloading the file, and can try again once it has finished.
+The lock ends with the download, or with the process that holds it.
+On network file systems (NFS, Lustre, GPFS) the lock may not keep processes on different machines apart.
+Downloads of the same server file then write the same bytes to the same places in one partial file, so the result is still correct, but the file may be transferred more than once.
+Processes that ask for the same missing public file at the same time each download it.
+So when many processes run in parallel, get the files they need once before starting them.
 
 ### Private data
 
@@ -330,6 +355,8 @@ The usual failures:
 - **"CERTIFICATE_VERIFY_FAILED" for public data:** a network that inspects HTTPS traffic replaces the server's certificate; ask the network's admins, or use another network.
 - **"not contacting the server over SFTP"**, **"not contacting the public server"** or **"no server is contacted":** `PLASMASDS_SERVER_ACCESS` is `public` or `local`, or `CI` is set; the message says which.
   Unset it, or set it to `all`, to use the servers.
+- **"another process is downloading …":** another Python process (another notebook kernel, say) is downloading the same private file; try again once it has finished.
+  The lock ends with that process, so stopping it also frees the file.
 - **"the test file … is missing":** the server was reached; tell the server's admins.
   (For them: the check needs `plasmasds_utility/test/connection_test.txt` in both trees, with the content `plasmasds_utility connection test`; the tests use the same folder for files of their own, which they remove themselves.)
 

@@ -11,6 +11,8 @@ The ``http_server`` fixture is a local web server whose answers each test script
 
 import collections
 import json
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -195,3 +197,42 @@ def sftp_server(tmp_path, home, ssh_keys):
     yield stub
     _sftp.close_all()
     stub.close()
+
+
+HOLD_LOCK = """
+import sys
+from pathlib import Path
+from plasmasds_utility import _files
+try:
+    with _files.locked(Path(sys.argv[1])):
+        print("locked", flush=True)
+        sys.stdin.read()
+except _files.FileInUseError:
+    print("in use", flush=True)
+"""
+
+
+@pytest.fixture
+def other_process():
+    """Start a process that takes the lock of a target and holds it until stopped.
+
+    Returns the process, or None if the lock was in use.
+    """
+    started = []
+
+    def start(target):
+        child = subprocess.Popen(
+            [sys.executable, "-c", HOLD_LOCK, str(target)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        started.append(child)
+        answer = child.stdout.readline()
+        assert answer in ("locked\n", "in use\n")
+        return child if answer == "locked\n" else None
+
+    yield start
+    for child in started:
+        child.kill()
+        child.wait()
