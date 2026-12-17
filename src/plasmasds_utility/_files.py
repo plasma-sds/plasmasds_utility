@@ -413,6 +413,21 @@ def partial_files(target):
     )
 
 
+def kept_note(opened):
+    """Return the note on the partial file a failed download keeps, if any.
+
+    opened lists the partial files the attempts wrote to (None for an attempt
+    that cannot resume). Only the last one is named, and only if it is still
+    there.
+    """
+    if not opened or opened[-1] is None or not opened[-1].exists():
+        return ""
+    return (
+        f"; the partial file {opened[-1]} is kept, and the next download of this "
+        "file continues it"
+    )
+
+
 class _Resume:
     """The partial file being written, and where writing starts.
 

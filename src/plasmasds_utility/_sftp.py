@@ -328,25 +328,11 @@ def download(
         attempts=attempts,
         backoff=backoff,
         use_cache=use_cache,
-        note=lambda: _kept_note(opened),
+        note=lambda: _files.kept_note(opened),
     )
     if fetched:
         _config.logger.info("downloaded %s to %s", remote, target)
     return target
-
-
-def _kept_note(opened):
-    """Return the note on the partial file a failed download keeps, if any.
-
-    Only the partial file of the server version the last attempt to open the
-    server file found is named, and only if it is still there.
-    """
-    if not opened or opened[-1] is None or not opened[-1].exists():
-        return ""
-    return (
-        f"; the partial file {opened[-1]} is kept, and the next download of this "
-        "file continues it"
-    )
 
 
 def _run(
