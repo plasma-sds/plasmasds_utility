@@ -17,11 +17,10 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import paramiko
 import pytest
-from _local_http import LocalHTTPServer
 from _sftp_server import StubSFTPServer
 
 from plasmasds_utility import _config, _sftp, client
@@ -97,7 +96,7 @@ def http_server(monkeypatch):
     """A local HTTP server on 127.0.0.1, scripted through FakeServer."""
     for variable in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         monkeypatch.delenv(variable, raising=False)
-    server = LocalHTTPServer(("127.0.0.1", 0), _Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.fake = FakeServer(server.server_address[1])
     # A short poll interval keeps shutdown() at teardown fast.
     thread = threading.Thread(

@@ -13,10 +13,9 @@ import re
 import threading
 import time
 import types
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from _local_http import LocalHTTPServer
 
 from plasmasds_utility import PathError, TransferError, _config, _files, _https
 
@@ -128,7 +127,7 @@ class _Handler(BaseHTTPRequestHandler):
 def server(monkeypatch):
     for variable in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         monkeypatch.delenv(variable, raising=False)
-    httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.fake = RangeServer(httpd.server_address[1])
     thread = threading.Thread(
         target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True

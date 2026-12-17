@@ -18,10 +18,9 @@ import sys
 import threading
 import time
 import types
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from _local_http import LocalHTTPServer
 from conftest import write_config
 
 import plasmasds_utility
@@ -160,7 +159,7 @@ def server(monkeypatch):
     for variable in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.daemon_threads = True
     httpd.block_on_close = False
     httpd.script = Script(httpd.server_address[1])
