@@ -533,6 +533,8 @@ def test_download_that_cannot_resume_writes_atomically(home, name, mtime):
             raise RuntimeError
     assert target.read_bytes() == b"old"
     assert [p.name for p in home.iterdir()] == [name]
+    # What a download of this kind killed without warning leaves behind.
+    (home / f".{name}.0123abcd.part").write_bytes(b"01")
     with _files.resuming(target, 10, mtime) as resumed:
         assert resumed.offset == 0
         resumed.file.write(b"0123456789")

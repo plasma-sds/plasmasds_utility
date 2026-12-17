@@ -561,9 +561,18 @@ def resuming(target, size, mtime):
     if mtime is None or len(os.fsencode(partial_path(target, size, mtime).name)) > (
         _NAME_MAX
     ):
-        with locked(target), writing(target) as written:
-            written.mtime = mtime
-            yield _Resume(written.file, 0, None)
+        with locked(target):
+            # Partial files of target from earlier downloads are stale here too,
+            # also the random-named ones a killed download of this kind leaves.
+            try:
+                for path in partial_files(target):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+            except OSError as error:
+                raise _local_error(target, error) from error
+            with writing(target) as written:
+                written.mtime = mtime
+                yield _Resume(written.file, 0, None)
         return
     with locked(target):
         partial = partial_path(target, size, mtime)
