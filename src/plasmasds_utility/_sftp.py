@@ -1036,12 +1036,19 @@ def _send(sftp, source, staged, size, remote):
     except FileNotFoundError:
         file = None
     if file is not None:
-        offset = file.stat().st_size
-        if offset is None or not _continues(sftp, source, staged, offset, size):
+        try:
+            offset = file.stat().st_size
+            continues = offset is not None and _continues(
+                sftp, source, staged, offset, size
+            )
+        except BaseException:
+            file.close()
+            raise
+        if not continues:
             file.close()
             if _remove(sftp, staged):
                 _config.logger.info(
-                    "removed the staged file %s: its end differs from %s",
+                    "removed the staged file %s: it is not a start of %s",
                     staged,
                     source.path,
                 )
