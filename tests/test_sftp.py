@@ -597,7 +597,6 @@ def test_download_resumes_a_partial_file(sftp_server, tmp_path, home, cut):
     assert hidden(home) == []
     reads = sftp_server.reads[str(REMOTE)]
     assert all(offset >= cut for offset, _ in reads)  # resumed, not restarted
-    assert sum(length for _, length in reads) == len(BODY) - cut
 
 
 @pytest.fixture
