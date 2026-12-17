@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from plasmasds_utility import _config, _files, _https, _paths, _sftp
 from plasmasds_utility.exceptions import (
@@ -610,8 +610,8 @@ class DataClient:
             f"({_config.server_access_note()})"
         )
 
-    def remove_partial_files(self, *, dry_run=False):
-        """Remove the partial files that interrupted downloads left behind.
+    def remove_partial_files(self, *, dry_run=False, server=False):
+        """Remove the partial files that interrupted transfers left behind.
 
         A private download that fails or is interrupted keeps what it received
         in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
@@ -623,23 +623,59 @@ class DataClient:
         directory is skipped. A file that a running download, in this or
         another process, is writing is skipped. Nothing else is touched.
 
+        With ``server=True`` it also removes this client's staged files on the
+        server: an upload that fails or is interrupted keeps them in the
+        staging folder (see :meth:`upload`), below
+        ``<staging_root>/<private_root>/<prefix>/`` and
+        ``<staging_root>/<public_root>/<prefix>/``. Only files named
+        ``.<name>.<size>-<mtime_ns>.part`` and not modified for at least an
+        hour are removed: SFTP has no locks, so a younger one may be an upload
+        in progress, also of another user.
+
         Parameters
         ----------
         dry_run : bool, default False
-            True only lists the files, including those of running downloads,
-            and removes nothing.
+            True only lists the files, including those of running downloads
+            and staged files younger than an hour, and removes nothing.
+        server : bool, default False
+            True also removes the staged files on the server, over SFTP.
 
         Returns
         -------
-        list of pathlib.Path
-            The files removed, or with ``dry_run`` the files found, sorted.
+        list
+            The files removed, or with ``dry_run`` the files found: the local
+            ones (:class:`pathlib.Path`), sorted, followed by those on the
+            server (:class:`pathlib.PurePosixPath`), sorted.
 
         Raises
         ------
         ConfigError
             As for :meth:`client_dir`.
+        AuthError
+            With ``server=True``, as for :meth:`upload`, also at once, before
+            anything is removed, if ``PLASMASDS_SERVER_ACCESS`` is
+            ``"public"`` or ``"local"``.
+        TransferError
+            With ``server=True``, if the server cannot be asked or a staging
+            folder cannot be listed; the local files are removed first.
+        PathError
+            With ``server=True``, if a configured root has a ``..`` part.
         """
-        return _files.remove_leftovers(self.client_dir(), dry_run=dry_run)
+        folders = []
+        if server:
+            settings = _config.settings()
+            folders = [
+                _paths.staging_folder(
+                    settings, PurePosixPath(settings[root], self.prefix)
+                )
+                for root in ("private_root", "public_root")
+            ]
+            _sftp.check_access(folders[0])
+        removed = _files.remove_leftovers(self.client_dir(), dry_run=dry_run)
+        staged = []
+        for folder in folders:
+            staged += _sftp.remove_staged(settings, folder, dry_run=dry_run)
+        return removed + sorted(staged)
 
     def check_updates(self):
         """Check every local data file against its server and download newer ones.

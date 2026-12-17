@@ -370,12 +370,7 @@ def _run(
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}")
-    if _config.server_access() != "all":
-        # Not remembered in _unavailable: the environment may change.
-        raise AuthError(
-            f"not contacting the server over SFTP for {remote}: "
-            f"{_config.server_access_note()}"
-        )
+    check_access(remote)
     server = _server(settings)
     for attempt in range(1, attempts + 1):
         with _lock:
@@ -428,6 +423,27 @@ def _run(
         f"cannot {verb} {remote} on {server[0]} after {attempts} "
         f"attempt{'s' if attempts > 1 else ''}: {last_error}{note()}"
     ) from last_error
+
+
+def check_access(remote):
+    """Raise AuthError if ``PLASMASDS_SERVER_ACCESS`` keeps SFTP from being used.
+
+    Parameters
+    ----------
+    remote : object
+        What would be asked for, for the message.
+
+    Raises
+    ------
+    AuthError
+        If ``PLASMASDS_SERVER_ACCESS`` is not ``"all"``.
+    """
+    if _config.server_access() != "all":
+        # Not remembered in _unavailable: the environment may change.
+        raise AuthError(
+            f"not contacting the server over SFTP for {remote}: "
+            f"{_config.server_access_note()}"
+        )
 
 
 def listdir(settings, remote_dir, *, timeout=30, attempts=3, backoff=1.0):
@@ -880,6 +896,119 @@ def upload(
     return mtime
 
 
+_STAGED_AGE = 3600  # seconds unchanged before a cleanup removes a staged file
+_now = time.time  # bound here: the tests replace the time module to skip sleeps
+
+
+def remove_staged(
+    settings, folder, *, dry_run=False, timeout=30, attempts=3, backoff=1.0
+):
+    """Remove the staged files that interrupted uploads left in a staging folder.
+
+    Looks below folder, with its subfolders, for regular files named as
+    :func:`upload` names staged files, ``.<name>.<size>-<mtime_ns>.part``, and
+    removes those not modified for at least an hour. SFTP has no locks, so a
+    younger one may be an upload in progress, also of another user. Links are
+    not followed, and nothing else is touched. A missing folder has none.
+
+    Parameters
+    ----------
+    settings : dict
+        The merged settings, as for :func:`download`.
+    folder : pathlib.PurePosixPath
+        A folder in the staging folder (see
+        :func:`plasmasds_utility._paths.staging_folder`).
+    dry_run : bool, default False
+        True only lists the staged files, also younger ones, and removes nothing.
+    timeout, attempts, backoff
+        As for :func:`download`.
+
+    Returns
+    -------
+    list of pathlib.PurePosixPath
+        The files removed (with ``dry_run``, found), sorted.
+
+    Raises
+    ------
+    AuthError, TransferError, ConfigError, ValueError
+        As for :func:`download`; a folder that cannot be listed is a TransferError.
+    """
+
+    def clean(sftp):
+        found = _staged_files(sftp, folder)
+        if dry_run:
+            return sorted(path for path, _ in found)
+        removed = []
+        oldest = _now() - _STAGED_AGE
+        for path, mtime in found:
+            if mtime is None or mtime > oldest:
+                _config.logger.info("not removing %s: changed within the hour", path)
+                continue
+            try:
+                sftp.remove(str(path))
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                if not _alive_sftp(sftp):
+                    raise
+                _config.logger.warning("cannot remove %s: %s", path, error)
+                continue
+            _config.logger.info("removed %s", path)
+            removed.append(path)
+        return sorted(removed)
+
+    return _run(
+        settings,
+        folder,
+        clean,
+        "clean up",
+        timeout=timeout,
+        attempts=attempts,
+        backoff=backoff,
+        use_cache=False,
+    )
+
+
+def _staged_files(sftp, folder):
+    """Return (path, mtime) of every staged file below folder on the server."""
+    found = []
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = sftp.listdir_attr(str(current))
+        except FileNotFoundError:
+            continue
+        except PermissionError as error:
+            raise TransferError(
+                f"access to {current} is denied on the private server"
+            ) from error
+        for entry in entries:
+            path = current / entry.filename
+            mode = entry.st_mode
+            if mode is not None and stat_module.S_ISDIR(mode):
+                pending.append(path)  # a listing describes links as links
+            elif (
+                (mode is None or stat_module.S_ISREG(mode))
+                and entry.filename.endswith(".part")
+                and _files._leftover_of(entry.filename) is not None
+            ):
+                found.append((path, entry.st_mtime))
+    return found
+
+
+def _alive_sftp(sftp):
+    """Return whether the SFTP channel and its connection are still open."""
+    channel = sftp.get_channel()
+    transport = channel.get_transport() if channel is not None else None
+    return (
+        channel is not None
+        and not channel.closed
+        and transport is not None
+        and transport.is_active()
+    )
+
+
 def _staged_note(staged):
     """Return the note on a staged file an upload keeps on the server."""
     return (
@@ -983,14 +1112,7 @@ def _is_status(sftp, error):
         return False
     if isinstance(error, ConnectionError):
         return False
-    channel = sftp.get_channel()
-    transport = channel.get_transport() if channel is not None else None
-    return (
-        channel is not None
-        and not channel.closed
-        and transport is not None
-        and transport.is_active()
-    )
+    return _alive_sftp(sftp)
 
 
 def _has_size(sftp, remote, size):
