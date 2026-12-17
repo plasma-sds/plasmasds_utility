@@ -327,3 +327,28 @@ def test_write_error_then_a_stop_never_completes_a_gap(
         assert not local(REMOTE).exists()
         return
     assert local(REMOTE).read_bytes() == source.read_bytes()
+
+
+OLD = 1_500_000_000
+
+
+@pytest.mark.parametrize("staged", ["none", "half", "all"])
+@pytest.mark.parametrize("key_mtime", [OLD, 4_000_000_000])  # past, future
+def test_replacement_is_newer_than_the_file_it_replaces(
+    server, source, staged, key_mtime
+):
+    # A staged file finished in an earlier call keeps the time of its last
+    # write; users of the old file must still see the new one as newer.
+    stub, local = server
+    data = source.read_bytes()
+    if staged != "none":
+        path = stage(server, source, data if staged == "all" else data[: SIZE // 2])
+        os.utime(path, (OLD - 100, OLD - 100))
+    key = local(REMOTE)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_bytes(b"old data")
+    os.utime(key, (key_mtime, key_mtime))
+    mtime = upload(source, archive_to=ARCHIVE)
+    assert key.read_bytes() == data
+    assert key.stat().st_mtime > key_mtime
+    assert mtime == int(key.stat().st_mtime)
