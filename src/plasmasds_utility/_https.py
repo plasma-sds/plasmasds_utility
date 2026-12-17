@@ -131,6 +131,14 @@ def _range_problem(headers, start, size, mtime):
     return None, (first, last)
 
 
+def _http_date(mtime):
+    """Return mtime as an HTTP date, or None if it is out of range."""
+    try:
+        return email.utils.formatdate(mtime, usegmt=True)
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
 def _request(url, found, timeout):
     """Send the GET request of one attempt; return (response, start).
 
@@ -147,7 +155,7 @@ def _request(url, found, timeout):
         url,
         headers={
             "Range": f"bytes={start}-",
-            "If-Range": email.utils.formatdate(mtime, usegmt=True),
+            "If-Range": _http_date(mtime),
         },
     )
     return urllib.request.urlopen(request, timeout=timeout), start
@@ -165,6 +173,10 @@ def _fetch_once(url, target, timeout, opened):
     """
     with _files.locked(target):
         found = _files.existing_partial(target)
+        if found is not None and _http_date(found[2]) is None:
+            logger.info("removing %s: its date cannot be sent", found[0])
+            _files.remove_partials(target)
+            found = None
         if found is not None:
             opened.append(found[0])  # kept if no answer comes
         try:
