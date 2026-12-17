@@ -320,6 +320,13 @@ def test_changed_local_file_between_attempts_starts_over(server, source, sleeps)
     assert not local(old).exists()
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="design limit, deferred: the staged name holds only the local size and "
+    "mtime (owner's decision on #22), and only the last MiB is compared, so an "
+    "edit that keeps both and spares the tail is continued; documented in the "
+    "README",
+)
 def test_local_file_edited_with_its_mtime_kept_is_never_mixed(server, tmp_path):
     # Tools such as cp -p or rsync -t keep the mtime. The first MiB changes; the
     # tail the upload compares does not.

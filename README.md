@@ -242,6 +242,7 @@ An upload that fails is tried again up to three times, and each attempt continue
 If it still fails, or is interrupted, the staged file is kept on the server, and the error message names it.
 A staged file is removed instead when the server refuses the archive or the rename step, or when the local file changes during the upload; the next upload then sends the whole file again.
 The next upload of the same local file continues it, as long as the local file keeps its size and modification time.
+A local file changed in a way that keeps both, for example rewritten with `cp -p` or `rsync -t`, is taken for the same file: only its last MiB is compared, so a change before that mixes old and new data on the server; remove the staged file first, by hand or, an hour after it last changed, with `data.remove_partial_files(server=True)`.
 Before continuing, the utility reads back the last MiB of the staged file and compares it with the local file; a staged file that differs, or is larger than the local file, is removed and the upload starts again from the beginning.
 A staged file of an earlier version of the local file is removed by the next upload of that key.
 So is one the server reported a write error for (a full disk, for example), as it may have a gap.
