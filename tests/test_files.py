@@ -409,6 +409,41 @@ def test_partial_files_of_a_longer_name_are_not_touched(home):
     assert (home / ".x.backup.part").exists()
 
 
+def test_existing_partial_gives_the_version_in_its_name(home):
+    target = home / "a.bin"
+    assert _files.existing_partial(target) is None
+    path = _files.partial_path(target, 10, 1519422481)
+    path.write_bytes(b"0123")
+    assert _files.existing_partial(target) == (path, 10, 1519422481, 4)
+
+
+@pytest.mark.parametrize("content", [b"", b"x" * 11])
+def test_existing_partial_with_nothing_to_continue_is_removed(home, content):
+    target = home / "a.bin"
+    path = _files.partial_path(target, 10, 5)
+    path.write_bytes(content)
+    assert _files.existing_partial(target) is None
+    assert not path.exists()
+
+
+def test_existing_partial_is_the_one_written_last(home):
+    target = home / "a.bin"
+    older = _files.partial_path(target, 10, 5)
+    newer = _files.partial_path(target, 20, 3)
+    older.write_bytes(b"old")
+    newer.write_bytes(b"new")
+    os.utime(older, (1000, 1000))
+    os.utime(newer, (2000, 2000))
+    assert _files.existing_partial(target)[0] == newer
+
+
+def test_existing_partial_skips_temporary_files_and_other_targets(home):
+    target = home / "a.bin"
+    (home / ".a.bin.0123abcd.part").write_bytes(b"temporary")
+    _files.partial_path(home / "a.bin.h5", 10, 5).write_bytes(b"other")
+    assert _files.existing_partial(target) is None
+
+
 def test_failure_keeps_the_partial_file_and_the_target(home):
     target = home / "x.h5"
     target.write_bytes(b"old")

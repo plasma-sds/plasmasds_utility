@@ -413,6 +413,58 @@ def partial_files(target):
     )
 
 
+def existing_partial(target):
+    """Return the partial file of target to continue, with its server version.
+
+    Of the partial files ``.<name>.<size>-<mtime>.part`` of target (see
+    :func:`partial_path`), the one written last is chosen. An empty one, or one
+    larger than the size in its name, holds nothing to continue and is removed.
+    The random-named files of :func:`writing` are not continued. The caller
+    holds the lock of target (see :func:`locked`).
+
+    Parameters
+    ----------
+    target : pathlib.Path
+        The file the partial file is for.
+
+    Returns
+    -------
+    tuple or None
+        ``(path, size, mtime, offset)``: the partial file, the size and
+        modification time of the server file in its name, and its own size;
+        None if there is none to continue.
+
+    Raises
+    ------
+    PathError
+        If the folder cannot be read or a useless partial file cannot be removed.
+    """
+    prefix = f".{target.name}."
+    found = []
+    try:
+        for path in partial_files(target):
+            size, dash, mtime = path.name[len(prefix) : -len(".part")].partition("-")
+            if not dash:
+                continue  # a temporary file of writing()
+            try:
+                status = os.stat(path)
+            except FileNotFoundError:
+                continue
+            if 0 < status.st_size <= int(size):
+                found.append(
+                    (status.st_mtime, path, int(size), int(mtime), status.st_size)
+                )
+                continue
+            logger.info("removing %s: it holds nothing to continue", path)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+    except OSError as error:
+        raise _local_error(target, error) from error
+    if not found:
+        return None
+    return max(found)[1:]
+
+
 def kept_note(opened):
     """Return the note on the partial file a failed download keeps, if any.
 
