@@ -469,8 +469,8 @@ def existing_partial(target):
 def kept_note(opened):
     """Return the note on the partial file a failed download keeps, if any.
 
-    opened lists the partial files the attempts wrote to (None for an attempt
-    that cannot resume). Only the last one is named, and only if it is still
+    opened lists the partial files the attempts continued or wrote to (None
+    for an attempt that cannot resume). Only the last one is named, and only if it is still
     there.
     """
     if not opened or opened[-1] is None or not opened[-1].exists():

@@ -157,11 +157,13 @@ def _fetch_once(url, target, timeout, opened):
     place or the attempt fails. Raises HTTPError for an HTTP error status, and
     OSError or HTTPException for connection problems, timeouts, truncated
     transfers and answers that do not continue the partial file (which is
-    then removed). The partial file written to (None for a download that
-    cannot resume) is appended to opened.
+    then removed). The partial file to continue, and the one written to
+    (None for a download that cannot resume), are appended to opened.
     """
     with _files.locked(target):
         found = _files.existing_partial(target)
+        if found is not None:
+            opened.append(found[0])  # kept if no answer comes
         try:
             response, start = _request(url, found, timeout)
         except urllib.error.HTTPError as error:
@@ -312,7 +314,7 @@ def download(url, target, *, timeout=30, attempts=3, backoff=1.0):
     if attempts < 1:  # before any I/O
         raise ValueError(f"attempts must be at least 1, got {attempts}")
     _files.make_parent(target)
-    opened = []  # the partial files the attempts wrote to
+    opened = []  # the partial files the attempts continued or wrote to
     _run(
         url,
         lambda: _fetch_once(url, target, timeout, opened),
