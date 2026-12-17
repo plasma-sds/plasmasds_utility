@@ -223,6 +223,7 @@ def _continue(url, target, response, found, start, opened):
         position = first  # where the next chunk starts in the server file
         while chunk := response.read(_CHUNK):
             if position + len(chunk) > last + 1:
+                partial.discard()  # the bytes before may be wrong as well
                 raise ConnectionError(f"{url} sent more than bytes {first}-{last}")
             if position + len(chunk) > end:
                 partial.file.write(chunk[max(0, end - position) :])

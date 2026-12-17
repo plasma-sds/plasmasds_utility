@@ -428,6 +428,25 @@ def test_206_body_longer_than_its_range_writes_nothing_past_it(server, home, ext
     assert target.read_bytes() == DATA
 
 
+@pytest.mark.parametrize("extra", [1, BLOCK + 3])
+def test_wrong_206_body_longer_than_its_range_keeps_no_wrong_bytes(server, home, extra):
+    last = SIZE - 2
+    answer = file(
+        headers={
+            "Content-Range": f"bytes {BLOCK}-{last}/{SIZE}",
+            "Content-Length": None,
+        },
+        body=OTHER[BLOCK : last + 1] + b"x" * extra,
+    )
+    server.serve(answer)
+    target = home / "file.bin"
+    seed(target, DATA, BLOCK)
+    with pytest.raises(TransferError):
+        _https.download(server.url, target, attempts=1)
+    assert not target.exists()
+    assert_partials_are_prefixes(home, (DATA, MTIME))
+
+
 @pytest.mark.parametrize("short", [1, BLOCK, SIZE - BLOCK - 1])
 def test_206_body_shorter_than_its_range_is_continued(server, home, short):
     answer = file(headers={"Content-Length": None}, cut=SIZE - short)
