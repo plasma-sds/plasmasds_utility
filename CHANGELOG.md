@@ -11,6 +11,7 @@ Until 1.0, a release that raises the second number (0.1 to 0.2) may change the i
 
 - In a terminal, the `WARNING` and `ERROR` prefixes printed to stderr are coloured yellow and red, also in Windows consoles, where the utility switches colour on; `NO_COLOR` turns this off, and notebooks and the log file stay plain ([#24](https://github.com/plasma-sds/plasmasds_utility/issues/24)).
 - Private downloads (SFTP) resume: a failed or interrupted download keeps what it received in a partial file next to the target, and the next attempt or `get()` continues it; a lock file keeps two processes from downloading the same file, and `DataClient.remove_partial_files()` removes partial files left behind ([#53](https://github.com/plasma-sds/plasmasds_utility/issues/53)).
+- Uploads resume: an upload is written to a staged file in a staging folder on the server (the setting `staging_root`, `.plasmasds_partial` by default) and renamed into place when complete; a failed or interrupted upload keeps the staged file, the next upload of the same local file continues it, and `DataClient.remove_partial_files(server=True)` removes staged files unchanged for an hour ([#54](https://github.com/plasma-sds/plasmasds_utility/issues/54)).
 
 ### Changed
 

@@ -144,12 +144,14 @@ A transfer cut short after such a change keeps a partial file that mixes both ve
 A change that keeps both the size and the modification time to the second cannot be told apart, so the partial file of the old version is then continued.
 Files whose name is too long for the partial file name (longer than 224 to 236 bytes, depending on the size of the file), and files on a server that gives no modification time, are downloaded from the beginning each time.
 A public download (HTTPS) that fails starts again from the beginning, up to three times; resuming it is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
+Uploads resume as well (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
 
 Partial files of files no longer needed stay until they are removed:
 
 ```python
 data.remove_partial_files(dry_run=True)  # list them
 data.remove_partial_files()  # remove them; returns the files removed
+data.remove_partial_files(server=True)  # also staged uploads on the server
 ```
 
 It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
@@ -227,13 +229,29 @@ data.on_server(key)  # the private server
 data.on_server(key, private=False)  # the public server, over HTTPS
 ```
 
-The file is uploaded to a temporary name next to its target (`.<name>.<random>.part`) and renamed into place only when complete, so people downloading it get either the complete old or the complete new file.
+The file is first written to a staged file in a staging folder on the server, outside the folders the web server serves, and renamed into place only when complete, so people downloading it get either the complete old or the complete new file.
+The staging folder is `.plasmasds_partial` in the SSH user's home (the setting `staging_root`); below it, the staged file's path mirrors its target: `private_html/renate-od/a/x.h5` is staged as `.plasmasds_partial/private_html/renate-od/a/.x.h5.<size>-<mtime_ns>.part`.
+The name holds the size and the modification time (in nanoseconds) of the local file.
 If a step fails, the message says which one, whether the file on the server is unchanged, and what may be left behind; a source file that changes during the upload is refused.
 Uploaded files are readable by everyone on the server (mode 0644, directories 0755), which public data needs to be served over HTTPS.
-The local copy is given the server's modification time, the time of the upload: `get(key, update="if_newer")` does not download your own upload again, while other users' copies are older and are updated by `update="if_newer"` or `check_updates()`.
+The local copy is given the server's modification time, the time the last data was written: `get(key, update="if_newer")` does not download your own upload again, while other users' copies are older and are updated by `update="if_newer"` or `check_updates()`.
 
-**For whoever manages the server:** the utility never deletes files on the server.
-A `.part` file left behind by a failed or interrupted upload (the message names it) can be deleted by hand; in the public tree it can also be downloaded until then.
+An upload that fails is tried again up to three times, and each attempt continues where the last one stopped.
+If it still fails, or is interrupted, the staged file is kept on the server, and the error message names it.
+The next upload of the same local file continues it, as long as the local file keeps its size and modification time.
+Before continuing, the utility reads back the last MiB of the staged file and compares it with the local file; a staged file that differs, or is larger than the local file, is removed and the upload starts again from the beginning.
+A staged file of an earlier version of the local file is removed by the next upload of that key.
+So is one the server reported a write error for (a full disk, for example), as it may have a gap.
+Two uploads of one key at once, from copies with the same size and modification time on two machines, write to the same staged file; like other simultaneous uploads of one key, this is not supported.
+A file whose name is longer than 215 to 227 bytes, depending on the size of the file, cannot be uploaded, as the staged name adds the size and the modification time.
+
+Staged files of uploads given up stay on the server until they are removed with `data.remove_partial_files(server=True)`.
+It removes this client's staged files in both trees, but only those not changed for at least an hour: the server has no locks, so a younger one may be an upload still running, also of another user.
+With `dry_run=True` it lists them all, also the younger ones, and removes nothing.
+
+**For whoever manages the server:** the utility deletes nothing on the server except its own staged files in the staging folder, and an archive name it made itself when the replacement then fails.
+The staging folder must be on the same file system as the private and the public tree, because a staged file is moved into place by a rename.
+Staged files can also be deleted by hand, once no upload is writing them.
 An archive name that a failed upload says may be left is a second name of the live file if both have the same content: delete it, never write over it in place, because writing over one name changes both.
 
 ## Where files go
@@ -303,7 +321,7 @@ You can also edit it by hand:
 }
 ```
 
-The other settings it may override are `host`, `port`, `user`, `private_root`, `public_root`, `public_url` and `host_keys`; a value must have the same type as the default.
+The other settings it may override are `host`, `port`, `user`, `private_root`, `public_root`, `staging_root`, `public_url` and `host_keys`; a value must have the same type as the default.
 What each one means, and how server paths are built from them, is explained in the packaged [`defaults.toml`](https://github.com/plasma-sds/plasmasds_utility/blob/master/src/plasmasds_utility/data/defaults.toml).
 An invalid value stops the utility with a `ConfigError` that names the file and the setting.
 An unknown setting is ignored with a warning, so a file written by a newer version still works with an older one.
