@@ -241,6 +241,11 @@ def _write_whole(url, target, response, opened):
     same name: a 200 answer replaces it, and is never appended to it.
     """
     headers = response.headers
+    if headers.get("Content-Range"):
+        raise ConnectionError(
+            f"{url} sent part of the file as a whole one (HTTP 200 with "
+            f"Content-Range {headers['Content-Range']!r})"
+        )
     expected = _content_length(headers, url)
     mtime = _server_time(headers.get("Last-Modified"), url)
     problem = _resume_problem(headers, target, expected, mtime)

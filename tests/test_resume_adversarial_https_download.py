@@ -324,6 +324,27 @@ def test_200_never_appends_to_a_partial_another_writer_creates(
     assert target.read_bytes() == DATA
 
 
+@pytest.mark.parametrize("offset", [0, 1, BLOCK, SIZE - 1])
+def test_200_holding_only_a_range_is_never_installed(server, home, offset):
+    # A broken proxy answers 200 with the Content-Range and body of a 206.
+    tail = file(
+        headers={"Content-Range": f"bytes {BLOCK}-{SIZE - 1}/{SIZE}"},
+        body=DATA[BLOCK:],
+        ranges=False,
+    )
+    server.serve(tail)
+    target = home / "file.bin"
+    if offset:
+        seed(target, DATA, offset)
+    with pytest.raises(TransferError):
+        _https.download(server.url, target, attempts=2)
+    assert not target.exists()
+    assert_partials_are_prefixes(home, (DATA, MTIME))
+    server.serve(file())
+    _https.download(server.url, target, attempts=1)
+    assert target.read_bytes() == DATA
+
+
 def test_server_ignoring_range_and_cutting_every_answer_never_mixes(server, home):
     cuts = [BLOCK + 5, 10, BLOCK * 2, 3]
     server.serve(*[file(ranges=False, cut=c) for c in cuts], file(ranges=False))
