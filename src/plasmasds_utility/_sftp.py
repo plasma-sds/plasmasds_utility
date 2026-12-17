@@ -783,10 +783,14 @@ def upload(
             # A rename either happened or did not; whether the staged file is
             # still there tells which, also when only the answer was lost. Its
             # name is predictable, so another upload or a cleanup may have
-            # removed it: the file at remote must have the size uploaded too.
+            # removed it: the file at remote must also be the staged file, by
+            # its size and modification time.
             present = _exists_or_unknown(sftp, staged)
             renaming = archived or not existed
-            if renaming and present is False and _has_size(sftp, remote, size):
+            moved = None  # whether remote is the staged file, None if unknown
+            if renaming and present is False:
+                moved = _is_version(sftp, remote, size, mtime)
+            if moved:
                 kept = False
                 _config.logger.warning(
                     "the server reported a failure renaming %s to %s (%s), but the "
@@ -799,14 +803,20 @@ def upload(
                 cause = error
                 if not existed:
                     cause = f"{error}; did {remote} appear on the server meanwhile?"
-                if renaming and present is None:  # the connection failed
-                    stray = [staged, archive_to] if archived else [staged]
+                if renaming and present is not True:
+                    # The connection failed, or the staged file is gone without
+                    # being at remote: an archive name may be the only copy.
+                    stray = [staged] if present is None else []
+                    if archived:
+                        stray.append(archive_to)
+                    gone = ", and the staged file is gone"
                     done = "replaced" if existed else "created"
                     outcome = f"it is not known whether {remote} was {done}"
                 else:
                     # Nothing was renamed: remote is as it was, and the staged
                     # file and an archive name made here are spares.
                     stray = [] if _remove(sftp, staged) else [staged]
+                    gone = ", and the staged file was removed"
                     if archived and not _remove(sftp, archive_to):
                         stray.append(archive_to)
                     outcome = (
@@ -834,7 +844,7 @@ def upload(
                     + (
                         f"; left on the server: {', '.join(map(str, stray))}"
                         if stray
-                        else ", and the staged file was removed"
+                        else gone
                     )
                 ) from error
 
@@ -935,12 +945,12 @@ def remove_staged(
     AuthError, TransferError, ConfigError, ValueError
         As for :func:`download`; a folder that cannot be listed is a TransferError.
     """
+    removed = []  # kept across attempts: a retry no longer finds these
 
     def clean(sftp):
         found = _staged_files(sftp, folder)
         if dry_run:
             return sorted(path for path, _ in found)
-        removed = []
         oldest = _now() - _STAGED_AGE
         for path, mtime in found:
             if mtime is None or mtime > oldest:
@@ -1124,12 +1134,15 @@ def _is_status(sftp, error):
     return _alive_sftp(sftp)
 
 
-def _has_size(sftp, remote, size):
-    """Return whether remote is on the server with this size (False if unknown)."""
+def _is_version(sftp, remote, size, mtime):
+    """Return whether remote has this size and mtime on the server, None if unknown."""
     try:
-        return sftp.stat(str(remote)).st_size == size
-    except _ERRORS:
+        attributes = sftp.stat(str(remote))
+    except FileNotFoundError:
         return False
+    except _ERRORS:
+        return None
+    return (attributes.st_size, attributes.st_mtime) == (size, mtime)
 
 
 def _denied_is_final(action, remote):

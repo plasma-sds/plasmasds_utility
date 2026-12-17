@@ -249,7 +249,7 @@ def test_removed_staged_file_is_not_taken_for_a_done_rename(
         raise OSError("Failure")
 
     monkeypatch.setattr(paramiko.SFTPClient, "rename", remove_then_fail)
-    with pytest.raises(TransferError, match="was not created"):
+    with pytest.raises(TransferError, match="not known whether .* was created"):
         upload(source)
     assert not local(REMOTE).exists()
 

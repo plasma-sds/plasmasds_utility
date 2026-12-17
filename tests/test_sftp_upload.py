@@ -546,3 +546,48 @@ def test_large_upload_logs_progress(server, source, monkeypatch, caplog):
     assert f"uploading {REMOTE}: 100 % (1 of 1 MB)" in [
         r.getMessage() for r in caplog.records
     ]
+
+
+# The staged name is predictable, so another upload or a cleanup may remove the
+# staged file. A rename whose answer is lost then counts as done only if the
+# file at the key is the staged file; otherwise the archive name is kept, as it
+# may be the only copy of the old file.
+
+
+OLD_TIME = 1_500_000_000
+
+
+@pytest.mark.parametrize("new", [b"new data", b"newer, longer data"])
+def test_staged_file_removed_before_a_failed_replace_keeps_the_archive(
+    existing, source, monkeypatch, new
+):
+    stub, local = existing
+    os.utime(local(REMOTE), (OLD_TIME, OLD_TIME))
+    source.write_bytes(new)  # b"new data" has the size of the old file
+
+    def remove_then_fail(sftp, old, new):
+        local(PurePosixPath(old)).unlink()
+        raise OSError("Failure")
+
+    monkeypatch.setattr(paramiko.SFTPClient, "posix_rename", remove_then_fail)
+    with pytest.raises(TransferError, match="not known whether .* was replaced") as e:
+        upload(source, archive_to=ARCHIVE)
+    assert f"left on the server: {ARCHIVE}" in str(e.value)
+    assert local(REMOTE).read_bytes() == b"old data"
+    assert local(ARCHIVE).read_bytes() == b"old data"
+
+
+def test_replace_done_but_unconfirmed_keeps_the_archive(existing, source, monkeypatch):
+    stub, local = existing
+    posix_rename = paramiko.SFTPClient.posix_rename
+
+    def rename_then_time_out(sftp, old, new):
+        posix_rename(sftp, old, new)
+        stub.denied.add(str(REMOTE))  # the check of the key fails too
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(paramiko.SFTPClient, "posix_rename", rename_then_time_out)
+    with pytest.raises(TransferError, match="not known whether .* was replaced"):
+        upload(source, archive_to=ARCHIVE)
+    assert local(ARCHIVE).read_bytes() == b"old data"
+    assert local(REMOTE).read_bytes() == b"new data"
