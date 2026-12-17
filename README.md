@@ -139,6 +139,9 @@ A private download (SFTP) that fails is tried again up to three times, and each 
 If it still fails, or is interrupted (Ctrl-C, or a job stopped at its time limit), what arrived is kept in a partial file next to the target, `.<name>.<size>-<mtime>.part`, named after the size and modification time of the server file; the error message names it.
 The next `get` of that file continues it.
 If the server file has changed since, the partial file is removed and the download starts again from the beginning.
+The same happens when it changes during a transfer.
+A change that keeps both the size and the modification time to the second cannot be told apart, so the partial file of the old version is then continued.
+Files whose name is too long for the partial file name (longer than 224 to 236 bytes, depending on the size of the file), and files on a server that gives no modification time, are downloaded from the beginning each time.
 A public download (HTTPS) that fails starts again from the beginning, up to three times; resuming it is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
 
 Partial files of files no longer needed stay until they are removed:
@@ -149,6 +152,7 @@ data.remove_partial_files()  # remove them; returns the files removed
 ```
 
 It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
+A lock file is always empty, so a file with content under that name is left alone.
 
 While a private file is downloaded, a lock file `.<name>.lock` next to it keeps other processes from downloading the same file.
 A second process gets a `TransferError` saying that another process is downloading the file, and can try again once it has finished.
