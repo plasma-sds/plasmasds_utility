@@ -415,7 +415,9 @@ def test_206_that_does_not_fit_on_the_last_attempt_keeps_no_wrong_bytes(
     assert_partials_are_prefixes(home, (DATA, MTIME))
 
 
-@pytest.mark.parametrize("extra", [b"x", b"x" * (BLOCK + 3)])
+@pytest.mark.parametrize(
+    "extra", [b"x", b"x" * (BLOCK + 3)], ids=["1 byte", "a block and 3 bytes"]
+)
 def test_206_body_longer_than_its_range_writes_nothing_past_it(server, home, extra):
     # No Content-Length, so the body runs to EOF, past the range it announced.
     last = SIZE - 2
