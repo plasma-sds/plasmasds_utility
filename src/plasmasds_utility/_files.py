@@ -122,11 +122,11 @@ def _release(fd, path):
     On POSIX the file is removed while still locked, so nobody can lock it
     after it is released and still believe it is the lock file. On Windows a
     file open elsewhere cannot be removed, so it is unlocked and closed first,
-    and removed only if nobody else has it open.
+    and removed only if nobody else has it open. A file with content is left
+    alone: :func:`locked` writes nothing, so it is someone else's file.
     """
     if fd is None:  # not locked: the file system cannot
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+        _unlink_empty(path)
         return
     if os.name == "nt":
         try:
@@ -134,15 +134,22 @@ def _release(fd, path):
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+        _unlink_empty(path)
         return
     try:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
+        if os.fstat(fd).st_size == 0:  # the file at path, checked when locked
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _unlink_empty(path):
+    """Remove path if it is an empty file; a file with content is not a lock file."""
+    with contextlib.suppress(OSError):
+        if os.stat(path).st_size == 0:
+            os.unlink(path)
 
 
 @contextlib.contextmanager
