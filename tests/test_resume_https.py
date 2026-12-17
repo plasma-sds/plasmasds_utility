@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from plasmasds_utility import TransferError, _config, _files, _https
+from plasmasds_utility import PathError, TransferError, _config, _files, _https
 
 BLOCK = _https._CHUNK
 SIZE = 2 * BLOCK + 123
@@ -35,7 +35,9 @@ class RangeServer:
     byte of the file and close), ``ranges=False`` (ignore Range), ``if_range=False``
     (ignore If-Range), ``status_416=True`` (416 to any Range), ``encoding``
     (Content-Encoding), ``content_range`` (sent instead of the right one),
-    ``length=False`` or ``last_modified=False`` (leave out the header). Each
+    ``length=False`` or ``last_modified=False`` (leave out the header) and
+    ``date`` (the Date header, as a POSIX time; default now), and ``stall``
+    (seconds to wait before answering). Each
     request is logged as a dict with its ``range``, ``status`` and ``sent`` bytes.
     """
 
@@ -67,6 +69,8 @@ class _Handler(BaseHTTPRequestHandler):
         answers = fake.answers
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
         data, mtime = answer["data"], answer["mtime"]
+        self.date = answer.get("date")
+        time.sleep(answer.get("stall", 0))
         start = None
         asked = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or "")
         if asked and answer.get("ranges", True):
@@ -108,6 +112,12 @@ class _Handler(BaseHTTPRequestHandler):
             body = body[: max(0, answer["cut"] - start)]
         self.wfile.write(body)
         entry["sent"] = len(body)
+
+    def date_time_string(self, timestamp=None):
+        """Send the scripted Date, if there is one."""
+        if getattr(self, "date", None) is not None:
+            return email.utils.formatdate(self.date, usegmt=True)
+        return super().date_time_string(timestamp)
 
     def log_message(self, format, *args):
         pass
@@ -327,7 +337,7 @@ def test_encoded_206_discards_the_partial_file(server, home):
 
 UNRESUMABLE = {
     "encoded": {"encoding": "gzip"},
-    "fresh": {"mtime": None},  # set to now in the test
+    "fresh": {"date": MTIME},  # Date - Last-Modified < 1 s
     "no length": {"length": False},
     "no last modified": {"last_modified": False},
 }
@@ -351,9 +361,7 @@ def interrupt_writes(monkeypatch):
 def test_answer_that_cannot_resume_keeps_no_partial_file(
     server, home, kind, monkeypatch
 ):
-    options = dict(UNRESUMABLE[kind])
-    if kind == "fresh":
-        options["mtime"] = int(time.time())  # Date - Last-Modified < 1 s
+    options = UNRESUMABLE[kind]
     server.serve(file(**options))
     target = home / "file.bin"
     with monkeypatch.context() as patch:
@@ -364,6 +372,82 @@ def test_answer_that_cannot_resume_keeps_no_partial_file(
     _https.download(server.url, target)
     assert target.read_bytes() == DATA
     assert server.ranges() == [None, None]
+    if options.get("last_modified", True):
+        assert target.stat().st_mtime == MTIME
+
+
+def test_file_a_second_older_than_the_answer_resumes(server, home):
+    server.serve(file(date=MTIME + 1, cut=BLOCK), file(date=MTIME + 1))
+    target = home / "file.bin"
+    with pytest.raises(TransferError):
+        _https.download(server.url, target, attempts=1)
+    assert _files.partial_path(target, SIZE, MTIME).stat().st_size == BLOCK
+    _https.download(server.url, target)
+    assert target.read_bytes() == DATA
+    assert server.ranges() == [None, f"bytes={BLOCK}-"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(1, 2), (1, BLOCK), (BLOCK - 1, BLOCK + 1), (BLOCK, 2 * BLOCK), (2, SIZE - 1)],
+)
+def test_cut_resumed_answer_resumes_again(server, home, first, second):
+    server.serve(file(cut=first), file(cut=second), file())
+    target = home / "file.bin"
+    partial = _files.partial_path(target, SIZE, MTIME)
+    for cut in (first, second):
+        with pytest.raises(TransferError):
+            _https.download(server.url, target, attempts=1)
+        assert partial.read_bytes() == DATA[:cut]
+    _https.download(server.url, target)
+    assert target.read_bytes() == DATA
+    assert server.ranges() == [None, f"bytes={first}-", f"bytes={second}-"]
+
+
+def test_local_write_failure_keeps_the_partial_file(server, home, monkeypatch):
+    server.serve(file())
+    target = home / "file.bin"
+    real = _files._LocalFile.write
+    calls = []
+
+    def write(self, data):
+        calls.append(len(data))
+        if len(calls) == 2:
+            raise PathError(f"cannot write {target}: disk full")
+        return real(self, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_files._LocalFile, "write", write)
+        with pytest.raises(PathError):
+            _https.download(server.url, target)
+    assert len(server.log) == 1  # a local failure is not retried
+    partial = _files.partial_path(target, SIZE, MTIME)
+    assert partial.read_bytes() == DATA[: partial.stat().st_size]
+    _https.download(server.url, target)
+    assert target.read_bytes() == DATA
+
+
+def test_second_thread_downloading_the_same_file_is_refused(server, home):
+    server.serve(file(stall=1.0))
+    target = home / "file.bin"
+    errors = []
+
+    def download():
+        try:
+            _https.download(server.url, target)
+        except TransferError as error:
+            errors.append(error)
+
+    first = threading.Thread(target=download)
+    first.start()
+    deadline = time.monotonic() + 5
+    while not server.log and time.monotonic() < deadline:
+        time.sleep(0.01)
+    download()
+    first.join()
+    assert [type(error) for error in errors] == [_files.FileInUseError]
+    assert target.read_bytes() == DATA
+    assert len(server.log) == 1
 
 
 def test_long_name_downloads_without_partial_file(server, home):
