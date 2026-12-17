@@ -78,11 +78,14 @@ def _resume_problem(headers, target, size, mtime):
     later request sends that date in If-Range, so the date must be a strong
     validator: at least a second older than the Date of the response (RFC 9110,
     8.8.2.2). Ranges count encoded bytes, so an encoded response cannot resume.
+    A date before 1970 does not fit the partial file name.
     """
     if size is None:
         return "no Content-Length"
     if mtime is None:
         return "no usable Last-Modified"
+    if mtime < 0:  # partial file names hold whole seconds from 1970 on
+        return "a Last-Modified before 1970"
     if headers.get("Content-Encoding"):
         return f"Content-Encoding {headers['Content-Encoding']}"
     try:
