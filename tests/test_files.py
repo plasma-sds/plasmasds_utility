@@ -442,6 +442,26 @@ def test_partial_file_removed_by_someone_else_is_an_error(home):
     assert not target.exists()
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root"
+)
+def test_read_only_leftovers_of_another_user_do_not_block_resuming(home):
+    # A download of another user killed in a shared folder leaves a partial
+    # file and a lock file this user may not write, but may remove.
+    target = home / "a.bin"
+    partial = _files.partial_path(target, 10, 5)
+    partial.write_bytes(b"01234")
+    lock = _files.lock_path(target)
+    lock.touch()
+    partial.chmod(0o444)
+    lock.chmod(0o444)
+    with _files.resuming(target, 10, 5) as resumed:
+        resumed.file.write(b"0123456789"[resumed.offset :])
+    assert target.read_bytes() == b"0123456789"
+    assert not lock.exists()
+    assert _files.partial_files(target) == []
+
+
 def test_resuming_refuses_a_target_locked_elsewhere(home, other_process):
     target = home / "x.h5"
     partial = _files.partial_path(target, len(BODY), MTIME)

@@ -76,7 +76,12 @@ def _acquire(path, target):
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     for _ in range(_LOCK_TRIES):
         try:
-            fd = os.open(path, flags, 0o666)
+            try:
+                fd = os.open(path, flags, 0o666)
+            except PermissionError:
+                # Left by another user in a shared folder, say: a lock needs
+                # no write access to its file.
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         except OSError as error:
             raise PathError(f"cannot create the lock file {path}: {error}") from error
         try:
@@ -412,10 +417,18 @@ def _open_partial(path, size):
     The offset is the size of the file opened, measured on the open file. A
     size measured on the path could be that of a file another writer moved
     into place meanwhile, and writing at it into a new, empty file would leave
-    zeros before the data. A file larger than size is removed.
+    zeros before the data. A file larger than size is removed, and so is one
+    this user may not write (left by another user in a shared folder, say).
     """
     for _ in range(_LOCK_TRIES):
-        fd = _open_at(path)
+        try:
+            fd = _open_at(path)
+        except PermissionError:
+            if not os.path.isfile(path):
+                raise  # the folder cannot be written
+            logger.info("removing %s: it cannot be written", path)
+            os.unlink(path)
+            continue
         offset = os.fstat(fd).st_size
         if offset <= size:
             return fd, offset
