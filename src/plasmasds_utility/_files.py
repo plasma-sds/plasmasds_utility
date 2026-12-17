@@ -394,11 +394,20 @@ def partial_files(target):
 
 
 class _Resume:
-    """The partial file being written, and where writing starts."""
+    """The partial file being written, and where writing starts.
 
-    def __init__(self, file, offset):
+    Call ``discard()`` before raising to remove the partial file, when its
+    content is known to be wrong.
+    """
+
+    def __init__(self, file, offset, path):
         self.file = file
         self.offset = offset
+        self.path = path
+        self.discarded = False
+
+    def discard(self):
+        self.discarded = True
 
 
 def _open_at(path):
@@ -494,8 +503,8 @@ def resuming(target, size, mtime):
 
     When the block ends normally, the partial file must have ``size`` bytes: it
     gets ``mtime`` and is moved over target with :func:`os.replace`. If the block
-    raises, the partial file is kept for the next attempt (unless it is empty)
-    and target is left unchanged.
+    raises, the partial file is kept for the next attempt, unless it is empty
+    or the block called ``discard()``, and target is left unchanged.
 
     The partial file is written only at explicit offsets and never truncated,
     so two writers of the same server version write the same bytes in the same
@@ -517,7 +526,9 @@ def resuming(target, size, mtime):
     ------
     object
         With attributes ``file`` (with ``write`` and ``tell``), positioned at
-        ``offset``, and ``offset``, the number of bytes already there.
+        ``offset``; ``offset``, the number of bytes already there; ``path``, the
+        partial file; and ``discard()``, to remove the partial file when the
+        block raises (its content is wrong).
 
     Raises
     ------
@@ -538,6 +549,7 @@ def resuming(target, size, mtime):
             opened = os.fstat(fd)
         except OSError as error:
             raise _local_error(target, error) from error
+        resume = None
         try:
             # Unbuffered: what arrived is on disk at once, also for a process
             # killed without warning, and a full disk shows at that write.
@@ -546,14 +558,16 @@ def resuming(target, size, mtime):
                     file.seek(offset)
                 except OSError as error:
                     raise _local_error(target, error) from error
-                yield _Resume(_LocalFile(file, target), offset)
+                resume = _Resume(_LocalFile(file, target), offset, partial)
+                yield resume
                 try:
                     file.flush()
                 except OSError as error:
                     raise _local_error(target, error) from error
         except BaseException:
             with contextlib.suppress(OSError):
-                if os.stat(partial).st_size == 0:
+                discarded = resume is not None and resume.discarded
+                if discarded or os.stat(partial).st_size == 0:
                     os.unlink(partial)
             raise
         _finish(partial, (opened.st_dev, opened.st_ino), target, size, mtime)

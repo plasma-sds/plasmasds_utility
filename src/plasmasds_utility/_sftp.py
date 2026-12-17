@@ -982,7 +982,9 @@ def _fetch(sftp, remote, target):
 
     A missing or forbidden server file raises TransferError and local file problems
     raise PathError; neither is retried. Other OSErrors are transfer failures, after
-    which the partial file is kept for the next attempt.
+    which the partial file is kept for the next attempt, unless the server file
+    changed during the transfer: then the partial file holds bytes of two
+    versions and is removed.
     """
     with _open_remote(sftp, remote) as file:
         size, mtime = _version(file)
@@ -1005,11 +1007,12 @@ def _fetch(sftp, remote, target):
                 partial.file.write(data)
                 received += len(data)
                 callback(received, size)
+            if _version(file) != (size, mtime):
+                partial.discard()
+                raise ConnectionError(
+                    f"{remote} changed on the server during the transfer"
+                )
             if received != size:
                 raise ConnectionError(
                     f"transfer cut short: received {received} of {size} bytes"
-                )
-            if _version(file) != (size, mtime):
-                raise ConnectionError(
-                    f"{remote} changed on the server during the transfer"
                 )
