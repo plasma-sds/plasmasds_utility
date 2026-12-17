@@ -242,12 +242,15 @@ def _write_whole(url, target, response, opened):
     same name: a 200 answer replaces it, and is never appended to it.
     """
     headers = response.headers
-    if headers.get("Content-Range"):
+    expected = _content_length(headers, url)
+    whole = None if expected is None else f"bytes 0-{expected - 1}/{expected}"
+    if headers.get("Content-Range") not in (None, whole):
+        # RFC 9110 gives Content-Range no meaning on a 200, but one naming only
+        # part of the file means a broken proxy sent part of it as the whole.
         raise ConnectionError(
             f"{url} sent part of the file as a whole one (HTTP 200 with "
             f"Content-Range {headers['Content-Range']!r})"
         )
-    expected = _content_length(headers, url)
     mtime = _server_time(headers.get("Last-Modified"), url)
     problem = _resume_problem(headers, target, expected, mtime)
     _files.remove_partials(target)

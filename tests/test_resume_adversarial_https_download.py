@@ -345,6 +345,15 @@ def test_200_holding_only_a_range_is_never_installed(server, home, offset):
     assert target.read_bytes() == DATA
 
 
+def test_200_with_a_content_range_of_the_whole_file_is_installed(server, home):
+    # Content-Range has no meaning on a 200 (RFC 9110, 14.4); one that names the
+    # whole file must not fail the download.
+    server.serve(file(headers={"Content-Range": f"bytes 0-{SIZE - 1}/{SIZE}"}))
+    target = home / "file.bin"
+    _https.download(server.url, target, attempts=1)
+    assert target.read_bytes() == DATA
+
+
 def test_server_ignoring_range_and_cutting_every_answer_never_mixes(server, home):
     cuts = [BLOCK + 5, 10, BLOCK * 2, 3]
     server.serve(*[file(ranges=False, cut=c) for c in cuts], file(ranges=False))
