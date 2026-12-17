@@ -297,6 +297,24 @@ def test_file_system_without_locks_only_warns(home, monkeypatch, caplog):
     assert list(home.iterdir()) == []
 
 
+def test_lock_file_that_cannot_be_removed_does_not_fail_the_write(home, monkeypatch):
+    # In a shared folder with the sticky bit, say, the lock file of another
+    # user can be locked but not removed.
+    target = home / "a.bin"
+    unlink = os.unlink
+
+    def refuse_lock(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(_files.lock_path(target)):
+            raise PermissionError(errno.EPERM, "not yours", os.fspath(path))
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(_files.os, "unlink", refuse_lock)
+    with _files.resuming(target, 10, 5) as resumed:
+        resumed.file.write(b"0123456789")
+    assert target.read_bytes() == b"0123456789"
+    assert _files._held == set()
+
+
 def test_lock_in_an_unwritable_place_is_a_path_error(home):
     with pytest.raises(PathError, match="cannot create the lock file"):
         with _files.locked(home / "missing" / "a.bin"):

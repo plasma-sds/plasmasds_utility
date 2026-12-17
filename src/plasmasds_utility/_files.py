@@ -139,7 +139,7 @@ def _release(fd, path):
         return
     try:
         if os.fstat(fd).st_size == 0:  # the file at path, checked when locked
-            with contextlib.suppress(FileNotFoundError):
+            with contextlib.suppress(OSError):  # gone, or not this user's to remove
                 os.unlink(path)
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
@@ -159,7 +159,8 @@ def locked(target):
 
     The lock is taken on the file ``.<name>.lock`` next to target (see
     :func:`lock_path`), without waiting, and released when the block ends or the
-    process does; the lock file is removed on release. A second request for the
+    process does; the lock file is removed on release if it is empty and this
+    user may remove it. A second request for the
     same target in this process (by another thread, say) is refused as well,
     without touching the lock file.
 
