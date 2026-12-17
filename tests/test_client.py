@@ -1258,3 +1258,21 @@ def test_remove_partial_files_in_the_client_directory(home):
     assert not partial.exists()
     assert target.read_bytes() == b"data"
     assert client.remove_partial_files() == []
+
+
+@pytest.mark.parametrize("private", [None, False])
+def test_get_says_another_process_is_downloading_a_public_file(
+    public_server, other_process, private
+):
+    # The lock now covers public downloads: get() must say so, and must not
+    # report the file as missing.
+    public_server.serve(
+        "/~data/renate-od/a.h5", {"body": b"data", "last_modified": LAST_MODIFIED}
+    )
+    client = DataClient("renate-od")
+    target = client.local_path("a.h5", private=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    assert other_process(target) is not None
+    with pytest.raises(TransferError, match="another process is downloading"):
+        client.get("a.h5", private=private)
+    assert not target.exists()
