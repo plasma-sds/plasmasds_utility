@@ -1,10 +1,11 @@
 """Write files atomically: through a partial file moved into place when complete.
 
-:func:`writing` is used for HTTPS downloads and the user configuration file: a
-failed or interrupted write removes its partial file. :func:`resuming` is used for
-SFTP downloads: a failed or interrupted download keeps its partial file, and the
-next download of the same server file continues it. In both, the target name only
-ever holds a complete file.
+:func:`writing` is used for the user configuration file and for downloads that
+cannot resume: a failed or interrupted write removes its partial file.
+:func:`resuming` is used for SFTP downloads, and :func:`resuming_held` for HTTPS
+downloads, which take the lock themselves: a failed or interrupted download keeps
+its partial file, and the next download of the same server file continues it. In
+all of them, the target name only ever holds a complete file.
 
 :func:`locked` keeps two processes from writing the same target at once, with a
 lock file next to it.
@@ -606,10 +607,15 @@ def resuming(target, size, mtime):
         yield partial
 
 
-def _remove_partial_files(target, keep=None):
-    """Remove the partial files of target, except keep; raise PathError on failure.
+def remove_partials(target, keep=None):
+    """Remove the partial files of target, except keep.
 
     With keep, the others are of another server version, which is logged.
+
+    Raises
+    ------
+    PathError
+        If the folder cannot be read or a partial file cannot be removed.
     """
     try:
         for path in partial_files(target):
@@ -645,7 +651,7 @@ def writing_afresh(target):
     PathError
         If a partial file cannot be removed, or as for :func:`writing`.
     """
-    _remove_partial_files(target)
+    remove_partials(target)
     with writing(target) as written:
         yield written
 
@@ -710,7 +716,7 @@ def resuming_held(target, size, mtime):
             yield _Resume(written.file, 0, None)
         return
     partial = partial_path(target, size, mtime)
-    _remove_partial_files(target, keep=partial)
+    remove_partials(target, keep=partial)
     try:
         fd, offset = _open_partial(partial, size)
         opened = os.fstat(fd)
