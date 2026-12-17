@@ -139,8 +139,11 @@ def _release(fd, path):
         return
     if os.name == "nt":
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            # Closing the file releases the lock as well, so a failed unlock
+            # must not fail the download that is already done.
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
         _unlink_empty(path)
