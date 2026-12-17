@@ -107,7 +107,6 @@ def http_server(monkeypatch):
     server.server_close()
 
 
-
 HUNG_TEST = 120  # seconds; the whole suite takes about 90
 
 
@@ -121,6 +120,7 @@ def end_a_hung_test():
     faulthandler.dump_traceback_later(HUNG_TEST, exit=True)
     yield
     faulthandler.cancel_dump_traceback_later()
+
 
 ENV_VARIABLES = (
     "XDG_CONFIG_HOME",
