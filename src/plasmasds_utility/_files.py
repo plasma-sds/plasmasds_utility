@@ -228,13 +228,37 @@ class _LocalFile:
         self._target = target
 
     def write(self, data):
+        view = memoryview(data)
         try:
-            return self._file.write(data)
+            while view:  # an unbuffered file may write less than it is given
+                view = view[self._file.write(view) :]
         except OSError as error:
             raise _local_error(self._target, error) from error
+        return len(data)
 
     def tell(self):
         return self._file.tell()
+
+
+@contextlib.contextmanager
+def _opened(fd, target, buffering=-1):
+    """Yield fd as a binary file for writing, and close it after the block.
+
+    An error closing it after a successful block (the last buffered data not
+    fitting on the disk, say) becomes :class:`PathError`. After a failed block
+    the block's own error is raised.
+    """
+    file = os.fdopen(fd, "wb", buffering=buffering)
+    try:
+        yield file
+    except BaseException:
+        with contextlib.suppress(OSError):
+            file.close()
+        raise
+    try:
+        file.close()
+    except OSError as error:
+        raise _local_error(target, error) from error
 
 
 def _create(target):
@@ -291,7 +315,7 @@ def writing(target):
     except OSError as error:
         raise _local_error(target, error) from error
     try:
-        with os.fdopen(fd, "wb") as file:
+        with _opened(fd, target) as file:
             partial = _Partial(_LocalFile(file, target))
             yield partial
             try:
@@ -490,7 +514,9 @@ def resuming(target, size, mtime):
         except OSError as error:
             raise _local_error(target, error) from error
         try:
-            with os.fdopen(fd, "wb") as file:
+            # Unbuffered: what arrived is on disk at once, also for a process
+            # killed without warning, and a full disk shows at that write.
+            with _opened(fd, target, buffering=0) as file:
                 try:
                     file.seek(offset)
                 except OSError as error:

@@ -51,7 +51,7 @@ def test_failure_keeps_the_old_file_and_no_temporary(home):
 class FullDisk:
     """A file object whose writes fail like a full disk."""
 
-    def __init__(self, fd, mode):
+    def __init__(self, fd, mode, buffering=-1):
         os.close(fd)
 
     def write(self, data):
@@ -61,6 +61,9 @@ class FullDisk:
         return 0
 
     def flush(self):
+        pass
+
+    def close(self):
         pass
 
     def __enter__(self):
@@ -79,6 +82,57 @@ def test_write_failure_is_a_path_error_and_leaves_nothing(home, monkeypatch):
             partial.file.write(b"data")
     assert target.read_bytes() == b"old"
     assert leftovers(home) == []
+
+
+@pytest.fixture
+def file_size_limit():
+    """Limit the size of files this process writes, like a disk that is full."""
+    resource = pytest.importorskip("resource")
+    import signal
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    yield lambda size: resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    signal.signal(signal.SIGXFSZ, handler)
+
+
+DATA = bytes(range(256)) * 1000  # larger than the write buffer of any Python
+
+
+@pytest.mark.parametrize("limit", [0, 1, 4096, len(DATA) // 2, len(DATA) - 1])
+def test_full_disk_while_writing_is_a_path_error(home, file_size_limit, limit):
+    target = home / "a.bin"
+    target.write_bytes(b"old")
+    file_size_limit(limit)
+    try:
+        with pytest.raises(PathError, match="cannot write"):
+            with _files.writing(target) as partial:
+                partial.file.write(DATA)
+    finally:
+        file_size_limit(2**62)
+    assert target.read_bytes() == b"old"
+    assert leftovers(home) == []
+
+
+@pytest.mark.parametrize("limit", [0, 1, 4096, len(DATA) // 2, len(DATA) - 1])
+def test_full_disk_while_resuming_is_a_path_error_that_keeps_a_prefix(
+    home, file_size_limit, limit
+):
+    target = home / "a.bin"
+    file_size_limit(limit)
+    try:
+        with pytest.raises(PathError, match="cannot write"):
+            with _files.resuming(target, len(DATA), 5) as partial:
+                partial.file.write(DATA)
+    finally:
+        file_size_limit(2**62)
+    assert not target.exists()
+    for path in _files.partial_files(target):
+        assert DATA.startswith(path.read_bytes())
+    with _files.resuming(target, len(DATA), 5) as partial:
+        partial.file.write(DATA[partial.offset :])
+    assert target.read_bytes() == DATA
 
 
 def test_failed_move_is_a_path_error_and_leaves_nothing(home, monkeypatch):
