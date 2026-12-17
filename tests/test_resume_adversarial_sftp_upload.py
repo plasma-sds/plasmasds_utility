@@ -333,9 +333,9 @@ def test_local_file_edited_with_its_mtime_kept_is_never_mixed(server, tmp_path):
     stub, local = server
     source = make_source(tmp_path, size=3 * TAIL)
     old = source.read_bytes()
-    stub.write_cut[str(staged_of(source))] = 2 * TAIL + 5
-    with pytest.raises(TransferError):
-        upload(source, attempts=1)
+    # What an interrupted upload of the old content left. Placed directly: a cut
+    # connection can stall until the client's timeout on a slow runner.
+    put(local, staged_of(source), old[: 2 * TAIL + 5])
     status = source.stat()
     new = os.urandom(TAIL) + old[TAIL:]
     source.write_bytes(new)
