@@ -405,3 +405,23 @@ def test_interrupt_while_waiting_for_a_write_answer_never_completes_a_gap(
         assert not local(REMOTE).exists()
         return
     assert local(REMOTE).read_bytes() == source.read_bytes()
+
+
+def test_staged_file_removed_during_the_upload_is_sent_again(server, source):
+    # Its name is predictable, so another upload's stale removal or a cleanup
+    # may remove it mid-upload. The upload must not blame the key, must not
+    # remember the key as missing, and must end with the local file at the key.
+    stub, local = server
+    staged = staged_of(source)
+    removed = []
+
+    def remove_once(remote, offset):
+        if remote == str(staged) and offset > 0 and not removed:
+            local(staged).unlink()
+            removed.append(offset)
+
+    stub.on_write = remove_once
+    upload(source)
+    assert removed
+    assert local(REMOTE).read_bytes() == source.read_bytes()
+    assert not local(staged).exists()

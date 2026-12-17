@@ -758,13 +758,20 @@ def upload(
                     f"{source} changed during the upload; upload it again when "
                     "it is complete"
                 )
-        attributes = sftp.stat(str(staged))
-        if attributes.st_size != size:
+        try:
+            attributes = sftp.stat(str(staged))
+            if attributes.st_size != size:
+                raise ConnectionError(
+                    f"upload cut short: {attributes.st_size} of {size} bytes are in "
+                    f"the staged file {staged}"
+                )
+            sftp.chmod(str(staged), _MODE)
+        except FileNotFoundError as error:
+            # Its name is predictable: another upload's stale removal or a
+            # cleanup may have removed it. The next attempt sends it again.
             raise ConnectionError(
-                f"upload cut short: {attributes.st_size} of {size} bytes are in "
-                f"the staged file {staged}"
-            )
-        sftp.chmod(str(staged), _MODE)
+                f"the staged file {staged} was removed during the upload"
+            ) from error
         # The size, if it equals the size of the file being replaced.
         same_size = size if existed and current.st_size == size else None
         # The time the data was written: chmod and the rename do not change it.
