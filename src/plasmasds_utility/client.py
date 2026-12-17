@@ -552,7 +552,11 @@ class DataClient:
             else:
                 try:
                     return _sftp.download(
-                        settings, remote, private_path, use_cache=not refresh
+                        settings,
+                        remote,
+                        private_path,
+                        use_cache=not refresh,
+                        if_missing=True,
                     )
                 except (AuthError, _sftp.NotOnServerError) as error:
                     if private:

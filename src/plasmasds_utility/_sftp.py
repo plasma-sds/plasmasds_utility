@@ -251,7 +251,15 @@ def forget(settings):
 
 
 def download(
-    settings, remote, target, *, use_cache=True, timeout=30, attempts=3, backoff=1.0
+    settings,
+    remote,
+    target,
+    *,
+    use_cache=True,
+    if_missing=False,
+    timeout=30,
+    attempts=3,
+    backoff=1.0,
 ):
     """Download a private file over SFTP to target, resuming an interrupted one.
 
@@ -274,6 +282,9 @@ def download(
         replaced only when the download is complete.
     use_cache : bool, default True
         False asks the server again for a file remembered as missing.
+    if_missing : bool, default False
+        True downloads nothing if target is a file when the transfer starts:
+        another thread of this process downloaded it while this one waited.
     timeout : float, default 30
         Seconds to wait for the connection, the login and each read.
     attempts : int, default 3
@@ -307,10 +318,10 @@ def download(
         If ``attempts`` is less than 1.
     """
     opened = []  # the partial files the attempts wrote to
-    _run(
+    fetched = _run(
         settings,
         remote,
-        lambda sftp: _fetch(sftp, remote, target, opened),
+        lambda sftp: _fetch(sftp, remote, target, opened, if_missing),
         "download",
         timeout=timeout,
         attempts=attempts,
@@ -318,7 +329,8 @@ def download(
         use_cache=use_cache,
         note=lambda: _kept_note(opened),
     )
-    _config.logger.info("downloaded %s to %s", remote, target)
+    if fetched:
+        _config.logger.info("downloaded %s to %s", remote, target)
     return target
 
 
@@ -980,7 +992,7 @@ def _version(file, remote):
     return attributes.st_size, int(attributes.st_mtime)
 
 
-def _fetch(sftp, remote, target, opened):
+def _fetch(sftp, remote, target, opened, if_missing=False):
     """Download one file over an open SFTP channel, resuming a partial file.
 
     The partial file (see :func:`_files.resuming`) is named after the server
@@ -995,7 +1007,11 @@ def _fetch(sftp, remote, target, opened):
     changed during the transfer: then the partial file holds bytes of two
     versions and is removed. The partial file written to (None for a download
     that cannot resume, see :func:`_files.resuming`) is appended to opened.
+    With if_missing, an existing target is left as it is. Returns whether the
+    file was downloaded.
     """
+    if if_missing and target.is_file():
+        return False
     with _open_remote(sftp, remote) as file:
         size, mtime = _version(file, remote)
         _files.make_parent(target)  # only once the server has the file
@@ -1027,3 +1043,4 @@ def _fetch(sftp, remote, target, opened):
                 raise ConnectionError(
                     f"transfer cut short: received {received} of {size} bytes"
                 )
+    return True
