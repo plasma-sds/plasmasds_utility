@@ -463,9 +463,10 @@ class DataClient:
         public copy normally costs one question per file and process; use
         ``private=False`` to skip it, for example offline).
 
-        A private download that fails or is interrupted keeps what it received
-        in a partial file next to the local copy, and the next ``get`` of the
-        same server file continues it (see :meth:`remove_partial_files`).
+        A download that fails or is interrupted, private or public, keeps what
+        it received in a partial file next to the local copy, and the next
+        ``get`` of the same server file continues it (see
+        :meth:`remove_partial_files`).
 
         The environment variable ``PLASMASDS_SERVER_ACCESS`` limits which servers
         are contacted, for CI and machines without network:
@@ -510,7 +511,7 @@ class DataClient:
             If the private server fails, other than by the fallbacks above, the
             file is not on the servers that were tried, a requested check of a
             local copy cannot be done, or another process is downloading the
-            same private file.
+            same file.
         ConfigError
             As for :meth:`client_dir`, if the configured SSH key is missing or
             unreadable, or if ``PLASMASDS_SERVER_ACCESS`` has another value than
@@ -610,8 +611,8 @@ class DataClient:
     def remove_partial_files(self, *, dry_run=False, server=False):
         """Remove the partial files that interrupted transfers left behind.
 
-        A private download that fails or is interrupted keeps what it received
-        in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
+        A download that fails or is interrupted, private or public, keeps what
+        it received in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
         and the next download of that file continues it. This removes such
         files, and the lock files ``.<name>.lock`` that a process stopped
         mid-download may leave, everywhere below :meth:`client_dir`. Links to
