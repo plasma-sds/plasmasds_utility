@@ -407,6 +407,7 @@ def test_interrupt_while_waiting_for_a_write_answer_never_completes_a_gap(
     assert local(REMOTE).read_bytes() == source.read_bytes()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove an open file")
 def test_staged_file_removed_during_the_upload_is_sent_again(server, source):
     # Its name is predictable, so another upload's stale removal or a cleanup
     # may remove it mid-upload. The upload must not blame the key, must not
