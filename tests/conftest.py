@@ -10,6 +10,7 @@ The ``http_server`` fixture is a local web server whose answers each test script
 """
 
 import collections
+import faulthandler
 import json
 import subprocess
 import sys
@@ -105,6 +106,21 @@ def http_server(monkeypatch):
     server.shutdown()
     server.server_close()
 
+
+
+HUNG_TEST = 120  # seconds; the whole suite takes about 90
+
+
+@pytest.fixture(autouse=True)
+def end_a_hung_test():
+    """Dump every thread's stack and exit if one test runs past HUNG_TEST.
+
+    A CI job that hits its time limit keeps no log, so a hang would otherwise
+    leave nothing to go on.
+    """
+    faulthandler.dump_traceback_later(HUNG_TEST, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
 
 ENV_VARIABLES = (
     "XDG_CONFIG_HOME",
