@@ -252,6 +252,7 @@ With `dry_run=True` it lists them all, also the younger ones, and removes nothin
 
 **For whoever manages the server:** the utility deletes nothing on the server except its own staged files in the staging folder, and an archive name it made itself when the replacement then fails.
 The staging folder must be on the same file system as the private and the public tree, because a staged file is moved into place by a rename.
+An upload refuses a `staging_root` that is empty, has a `..` part, or lies inside `private_root` or `public_root`; a relative and an absolute path are not compared.
 Staged files can also be deleted by hand, once no upload is writing them.
 An archive name that a failed upload says may be left is a second name of the live file if both have the same content: delete it, never write over it in place, because writing over one name changes both.
 

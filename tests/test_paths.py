@@ -2,7 +2,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from plasmasds_utility import PathError, _paths
+from plasmasds_utility import ConfigError, PathError, _paths
 
 VALID_KEYS = {
     "a.h5": ("a.h5",),
@@ -215,3 +215,31 @@ def test_staged_path_never_leads_out_of_the_staging_root(root):
     remote = _paths.private_remote(settings, "renate-od", "a.h5")
     with pytest.raises(PathError, match="out of the staging folder"):
         _paths.staged_path(settings, remote, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "staging_root",
+    ["", ".", "..", "a/../b", "private_html", "public_html", "public_html/stage"],
+)
+@pytest.mark.parametrize("private", [True, False])
+def test_staging_root_in_a_served_tree_or_climbing_out_is_refused(
+    staging_root, private
+):
+    settings = {**SETTINGS, "staging_root": staging_root}
+    remote = (_paths.private_remote if private else _paths.public_remote)(
+        settings, "renate-od", "a/x.h5"
+    )
+    with pytest.raises(ConfigError, match="staging_root"):
+        _paths.staged_path(settings, remote, 1, 2)
+
+
+@pytest.mark.parametrize("staging_root", ["public_html2", "stage/public_html", "/srv"])
+def test_staging_root_beside_the_served_trees_is_accepted(staging_root):
+    settings = {**SETTINGS, "staging_root": staging_root}
+    for remote in (
+        _paths.private_remote(settings, "renate-od", "x.h5"),
+        _paths.public_remote(settings, "renate-od", "x.h5"),
+    ):
+        staged = _paths.staged_path(settings, remote, 1, 2)
+        assert not staged.is_relative_to(settings["private_root"])
+        assert not staged.is_relative_to(settings["public_root"])

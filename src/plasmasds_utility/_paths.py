@@ -13,7 +13,7 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from plasmasds_utility.exceptions import PathError
+from plasmasds_utility.exceptions import ConfigError, PathError
 
 # Windows opens these as devices, with or without an extension: writing to them loses
 # the data silently.
@@ -202,6 +202,11 @@ def staging_folder(settings, remote_folder):
     PathError
         If ``remote_folder`` has a ``..`` part (from a configured root), which
         would lead out of the staging folder.
+    ConfigError
+        If ``staging_root`` is empty, has a ``..`` part, or the folder would be
+        in ``private_root`` or ``public_root``, which the web server may serve.
+        Roots are compared as written: a relative one and an absolute one are
+        not compared.
     """
     parts = (
         remote_folder.parts[1:] if remote_folder.is_absolute() else remote_folder.parts
@@ -211,7 +216,24 @@ def staging_folder(settings, remote_folder):
             f"cannot stage uploads into {remote_folder}: '..' would lead out of "
             "the staging folder"
         )
-    return PurePosixPath(settings["staging_root"], *parts)
+    root = PurePosixPath(settings["staging_root"])
+    if not root.parts or ".." in root.parts:
+        raise ConfigError(
+            f"staging_root must name a folder without '..', got "
+            f"{settings['staging_root']!r}"
+        )
+    folder = root.joinpath(*parts)
+    for name in ("private_root", "public_root"):
+        served = PurePosixPath(settings[name])
+        if folder.is_absolute() == served.is_absolute() and folder.is_relative_to(
+            served
+        ):
+            raise ConfigError(
+                f"staging_root {settings['staging_root']!r} puts staged uploads "
+                f"into {name} ({settings[name]!r}); it must be outside the "
+                "private and the public tree"
+            )
+    return folder
 
 
 def staged_path(settings, remote, size, mtime_ns):

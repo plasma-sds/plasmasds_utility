@@ -678,12 +678,14 @@ def upload(
         rename the server reports as failed but did, its answer lost, counts as
         done, with a warning.)
     AuthError, ConfigError, ValueError
-        As for :func:`download`.
+        As for :func:`download`; ConfigError also for a ``staging_root`` that
+        :func:`plasmasds_utility._paths.staging_folder` refuses.
     PathError
         If the local file cannot be read or changes during the upload, its staged
         file name would be longer than 255 bytes, or a configured root has a
         ``..`` part.
     """
+    _paths.staging_folder(settings, remote.parent)  # checked before any request
     staged = None  # the staged file of the last attempt
     kept = False  # whether the staged file may be on the server
 

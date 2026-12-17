@@ -650,7 +650,8 @@ class DataClient:
         Raises
         ------
         ConfigError
-            As for :meth:`client_dir`.
+            As for :meth:`client_dir`; with ``server=True`` also as for
+            :meth:`upload`.
         AuthError
             With ``server=True``, as for :meth:`upload`, also at once, before
             anything is removed, if ``PLASMASDS_SERVER_ACCESS`` is
@@ -908,7 +909,8 @@ class DataClient:
             public data need it too. Also at once, without connecting, if
             ``PLASMASDS_SERVER_ACCESS`` is ``"public"`` or ``"local"``.
         ConfigError
-            As for :meth:`get`.
+            As for :meth:`get`; also if ``staging_root`` is empty, has a ``..``
+            part, or lies in ``private_root`` or ``public_root``.
 
         Examples
         --------

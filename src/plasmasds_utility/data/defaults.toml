@@ -36,6 +36,8 @@ public_root = "public_html"
 #   = /home/data/.plasmasds_partial/private_html/renate-od/a/...
 # Never served over HTTP. Must be on the same file system as private_root and
 # public_root, because the move is a rename (confirmed for deep on 2026-12-16).
+# Uploads refuse an empty value, a '..' part, and a folder in private_root or
+# public_root.
 staging_root = ".plasmasds_partial"
 
 # HTTPS only, for downloads of public data; no SSH key needed:
