@@ -10,8 +10,8 @@ must match the partial file in Content-Range and Last-Modified, or 200 with the
 whole file of a new version, which replaces the partial file. Each attempt is
 one request, under the lock of the target (see
 :func:`plasmasds_utility._files.locked`). An answer that cannot resume (no
-Content-Length or Last-Modified, a Content-Encoding, or a Last-Modified less than
-a second before its Date) is written through
+Content-Length, Last-Modified or Date, a Last-Modified before 1970 or less than a
+second before the Date, or a Content-Encoding) is written through
 :func:`plasmasds_utility._files.writing`, which removes its file on failure. The
 target name never holds a partial file.
 """
@@ -291,9 +291,10 @@ def download(url, target, *, timeout=30, attempts=3, backoff=1.0):
     server file, in this call or a later one, asks only for the rest; a partial
     file of another version is removed. A lock file next to target
     (``.<name>.lock``) keeps two processes from downloading it at once. An
-    answer without Content-Length or a usable Last-Modified, with a
-    Content-Encoding, or of a file changed less than a second before it was
-    sent, is downloaded from the beginning each time. An answer without
+    answer without Content-Length, a usable Last-Modified or a usable Date,
+    with a Last-Modified before 1970 or a Content-Encoding, or of a file
+    changed less than a second before it was sent, is downloaded from the
+    beginning each time. An answer without
     Content-Length that ends by closing the connection cannot be told from one
     cut short, so such a cut goes unnoticed.
 

@@ -148,7 +148,7 @@ Files whose name is too long for the partial file name (longer than 224 to 236 b
 A public download asks the server for the rest of the partial file, only if the server file still has the modification time in its name (an HTTP `Range` request with `If-Range`).
 If the server file has changed, the server sends the whole new file, which replaces the partial file.
 An answer that does not fit the partial file (another range, size or modification time) removes it, and the next attempt starts from the beginning.
-A public file is downloaded from the beginning each time if the server gives no size or modification time, sends it compressed, or sends it less than a second after it last changed.
+A public file is downloaded from the beginning each time if the server gives no size, modification time or date, gives a modification time before 1970, sends it compressed, or sends it less than a second after it last changed.
 An answer without a size that ends by closing the connection cannot be told from one cut short, so such a cut goes unnoticed.
 Uploads resume as well (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
 
