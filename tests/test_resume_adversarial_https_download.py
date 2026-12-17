@@ -8,6 +8,7 @@ partial file, a partial file is always a true prefix of one server version,
 and the number of requests stays bounded by the attempts.
 """
 
+import datetime
 import email.utils
 import os
 import random
@@ -32,6 +33,17 @@ DATA = random.Random(1).randbytes(SIZE)
 OTHER = random.Random(2).randbytes(SIZE)
 MTIME = 1_600_000_000  # 2020, well before any Date the server sends
 CUTS = [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, SIZE - 1]
+
+
+def http_date(timestamp):
+    """Format a POSIX time as an HTTP date, also before 1970 on Windows.
+
+    ``email.utils.formatdate`` uses ``time.gmtime``, which Windows refuses for
+    such times.
+    """
+    moment = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
+    moment += datetime.timedelta(seconds=timestamp)
+    return email.utils.format_datetime(moment, usegmt=True)
 
 
 class Script:
@@ -95,7 +107,7 @@ class _Handler(BaseHTTPRequestHandler):
             if (
                 if_range is None
                 or not answer.get("if_range", True)
-                or if_range == email.utils.formatdate(mtime, usegmt=True)
+                or if_range == http_date(mtime)
             ):
                 if answer.get("status_416") or int(asked[1]) >= len(data):
                     entry["status"] = 416
@@ -110,7 +122,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["Content-Range"] = f"bytes {start}-{len(data) - 1}/{len(data)}"
         body = answer.get("body", data[start:])
         headers["Content-Length"] = str(len(body))
-        headers["Last-Modified"] = email.utils.formatdate(mtime, usegmt=True)
+        headers["Last-Modified"] = http_date(mtime)
         headers.update(answer.get("headers", {}))
         entry["status"] = status
         self.send_response(status)
@@ -136,7 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def date_time_string(self, timestamp=None):
         if getattr(self, "date", None) is not None:
-            return email.utils.formatdate(self.date, usegmt=True)
+            return http_date(self.date)
         return super().date_time_string(timestamp)
 
     def log_message(self, format, *args):
@@ -383,9 +395,7 @@ def bad_206(offset):
         "total unknown": {"Content-Range": f"bytes {offset}-{SIZE - 1}/*"},
         "no content range": {"Content-Range": None},
         "no last modified": {"Last-Modified": None},
-        "last modified a second later": {
-            "Last-Modified": email.utils.formatdate(MTIME + 1, usegmt=True)
-        },
+        "last modified a second later": {"Last-Modified": http_date(MTIME + 1)},
         "gzip": {"Content-Encoding": "gzip"},
         "length too long": {"Content-Length": str(SIZE - offset + 1)},
     }
