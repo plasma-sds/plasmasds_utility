@@ -150,9 +150,9 @@ The review checks correctness first, then these four properties.
   - SSH host keys are verified; unknown hosts are rejected, never auto-accepted.
   - No secrets in code, packaged defaults, logs, exception messages, test fixtures or PR text.
   - Every connection and transfer has a timeout; retries are bounded with backoff.
-  - Downloads go to a partial file in the target directory, named after the server file's size and mtime, and are moved into place atomically when complete.
-    A failed or interrupted transfer keeps the partial file for the next attempt, which resumes it.
-    The target never holds a partial file.
+  - Downloads go to a file in the target directory and are moved into place atomically when complete; the target never holds a partial file.
+    Private (SFTP) downloads write a partial file named after the server file's size and mtime, which a failed or interrupted transfer keeps for the next attempt to resume.
+    Public (HTTPS) downloads remove their temporary file on failure until #55.
   - Resolved paths stay inside their configured base, locally and on the server; a crafted key or name cannot climb out with `..` or an absolute path.
   - Public downloads use HTTPS where the server offers it.
 
