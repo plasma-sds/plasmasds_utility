@@ -519,9 +519,10 @@ def test_process_killed_mid_transfer_leaves_a_partial_the_next_download_resumes(
     start = len(sftp_server.reads[str(REMOTE)])
     download(target)
     assert target.read_bytes() == body
-    offsets, count = read_since(sftp_server, start)
+    # Only where reads start: the killed child's queued reads may still be
+    # served and logged after `start` (seen on Windows CI).
+    offsets, _ = read_since(sftp_server, start)
     assert all(offset >= len(kept) for offset in offsets)
-    assert count == len(body) - len(kept)
     assert hidden(home) == []
 
 
