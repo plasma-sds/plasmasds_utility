@@ -149,6 +149,7 @@ A public download asks the server for the rest of the partial file, only if the 
 If the server file has changed, the server sends the whole new file, which replaces the partial file.
 An answer that does not fit the partial file (another range, size or modification time) removes it, and the next attempt starts from the beginning.
 A public file is downloaded from the beginning each time if the server gives no size or modification time, sends it compressed, or sends it less than a second after it last changed.
+An answer without a size that ends by closing the connection cannot be told from one cut short, so such a cut goes unnoticed.
 Uploads resume as well (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
 
 Partial files of files no longer needed stay until they are removed:

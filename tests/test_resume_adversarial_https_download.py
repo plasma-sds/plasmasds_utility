@@ -479,7 +479,22 @@ UNRESUMABLE = {
 }
 
 
-@pytest.mark.parametrize("kind", UNRESUMABLE)
+# A body without Content-Length ends when the server closes the connection
+# (HTTP/1.0), so a cut cannot be told from the end of the file.
+CUT_UNDETECTABLE = pytest.mark.xfail(
+    reason="a close-delimited body cut short looks complete", strict=True
+)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param(kind, marks=CUT_UNDETECTABLE)
+        if kind == "no Content-Length"
+        else kind
+        for kind in UNRESUMABLE
+    ],
+)
 @pytest.mark.parametrize("cut", [1, BLOCK])
 def test_answer_that_cannot_resume_is_atomic_and_restarts(server, home, kind, cut):
     options = UNRESUMABLE[kind]

@@ -287,7 +287,9 @@ def download(url, target, *, timeout=30, attempts=3, backoff=1.0):
     (``.<name>.lock``) keeps two processes from downloading it at once. An
     answer without Content-Length or a usable Last-Modified, with a
     Content-Encoding, or of a file changed less than a second before it was
-    sent, is downloaded from the beginning each time.
+    sent, is downloaded from the beginning each time. An answer without
+    Content-Length that ends by closing the connection cannot be told from one
+    cut short, so such a cut goes unnoticed.
 
     The local file gets the server's modification time from the ``Last-Modified``
     header, which the update check relies on.
