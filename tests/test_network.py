@@ -104,6 +104,7 @@ def server_files():
 
     Yields a function giving the server path of a name in one tree. The test
     folders (``plasmasds_utility/test`` in both trees) were made for these tests.
+    Staged files with these names in the staging folder are removed too.
     Removal uses its own session; anything it cannot remove is reported, for an
     admin to delete.
     """
@@ -119,15 +120,18 @@ def server_files():
     left = []
     try:
         for tree in ("private", "public"):
-            folder = PurePosixPath(
-                settings[f"{tree}_root"], "plasmasds_utility", "test"
-            )
-            for name in sftp.listdir(str(folder)):
-                if tag in name:
-                    try:
-                        sftp.remove(f"{folder}/{name}")
-                    except OSError:
-                        left.append(f"{folder}/{name}")
+            test = PurePosixPath(settings[f"{tree}_root"], "plasmasds_utility", "test")
+            for folder in (test, _paths.staging_folder(settings, test)):
+                try:
+                    names = sftp.listdir(str(folder))
+                except FileNotFoundError:
+                    continue
+                for name in names:
+                    if tag in name:
+                        try:
+                            sftp.remove(f"{folder}/{name}")
+                        except OSError:
+                            left.append(f"{folder}/{name}")
     finally:
         client.close()
     assert not left, f"cannot remove test files from the server: {left}"
@@ -165,6 +169,36 @@ def test_upload_to_the_data_server(home, server_files):
     assert client.on_server(key) is True
     assert client.on_server(key, private=False) is True
     assert client.on_server(old + ".missing") is False
+
+
+@pytest.mark.private
+def test_upload_resumes_from_a_staged_file(home, server_files):
+    plasmasds_utility.set_ssh_key(SSH_KEY)
+    client = DataClient("plasmasds_utility", working_dir=home / "data")
+    settings = _config.settings()
+    remote = server_files("private", "resumed.bin")
+    key = f"test/{remote.name}"
+    local = client.local_path(key)
+    local.parent.mkdir(parents=True)
+    body = os.urandom(100_000)
+    local.write_bytes(body)
+    status = local.stat()
+    staged = _paths.staged_path(settings, remote, status.st_size, status.st_mtime_ns)
+    # What an interrupted upload of the same local file leaves: the first bytes,
+    # under the staged name. The real server must take the rest and the rename
+    # from the staging folder into the served tree.
+    ssh, sftp = _sftp._connect(settings, 30, paramiko.PKey.from_path(SSH_KEY))
+    try:
+        _sftp._make_dirs(sftp, staged.parent)
+        with sftp.open(str(staged), "wb") as file:
+            file.write(body[:40_000])
+    finally:
+        ssh.close()
+    client.upload(key)
+    assert _sftp.stat(settings, remote)[0] == len(body)
+    assert not _sftp.exists(settings, staged)
+    copy = DataClient("plasmasds_utility", working_dir=home / "copy")
+    assert copy.get(key, private=True).read_bytes() == body
 
 
 @pytest.mark.network
