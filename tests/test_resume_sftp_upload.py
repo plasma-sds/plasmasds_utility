@@ -277,3 +277,53 @@ def test_resumed_upload_reports_progress_from_its_offset(
     assert any("resuming from 2 MB" in m for m in messages)
     assert f"uploading {REMOTE}: 60 % (1 of 3 MB)" not in messages
     assert f"uploading {REMOTE}: 100 % (3 of 3 MB)" in messages
+
+
+TAIL_BLOCKS = 1024 * 1024 // BLOCK  # the owner's tail: the last MiB is compared
+
+
+@pytest.mark.parametrize(
+    "distance", [1, TAIL_BLOCKS - 1, TAIL_BLOCKS, TAIL_BLOCKS + 1, 101, 150]
+)
+@pytest.mark.parametrize("stop", ["cut", "interrupt", "local read error"])
+def test_write_error_then_a_stop_never_completes_a_gap(
+    server, tmp_path, monkeypatch, distance, stop
+):
+    # A pipelined write fails, and the upload stops some blocks later, before
+    # it would otherwise read that answer. Whatever the distance, the key ends
+    # up identical to the local file, or the upload fails.
+    stub, local = server
+    source = tmp_path / "x.h5"
+    source.write_bytes(os.urandom(200 * BLOCK).replace(b"\0", b"\1"))
+    staged = staged_of(source)
+    failing, stopping = 10 * BLOCK, (10 + distance) * BLOCK
+    stub.write_fail[str(staged)] = failing
+    with pytest.MonkeyPatch.context() as patch:
+        if stop == "cut":
+            stub.write_cut[str(staged)] = stopping
+            expected = TransferError
+        else:
+            expected = KeyboardInterrupt if stop == "interrupt" else PathError
+            real = _config.progress
+
+            def progress(verb, name, total, done=0):
+                callback = real(verb, name, total, done=done)
+
+                def report(value, total=None):
+                    if value >= stopping:
+                        raise expected("stopped")
+                    return callback(value, total)
+
+                return report
+
+            patch.setattr(_config, "progress", progress)
+        with pytest.raises((expected, TransferError)):
+            upload(source, attempts=1)
+    stub.write_cut.clear()
+    stub.write_fail.clear()
+    try:
+        upload(source)
+    except TransferError:
+        assert not local(REMOTE).exists()
+        return
+    assert local(REMOTE).read_bytes() == source.read_bytes()

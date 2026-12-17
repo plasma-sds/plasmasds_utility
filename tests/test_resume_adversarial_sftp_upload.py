@@ -223,14 +223,19 @@ def test_ctrl_c_after_a_write_error_never_completes_a_gap(server, tmp_path):
 
 @pytest.mark.parametrize(
     "gap_end",
-    [1, BLOCK, TAIL - 1, TAIL, TAIL + 1, TAIL + BLOCK, 2 * TAIL],
+    [1, BLOCK, TAIL - 1],
     ids=lambda n: f"gap_ends_{n}_before_end",
 )
-def test_staged_file_with_a_gap_anywhere_is_never_completed(server, tmp_path, gap_end):
-    # A gap of zeros a failed pipelined write leaves, at any distance from the
-    # end of the staged file.
+def test_staged_file_with_a_gap_in_the_tail_is_never_completed(
+    server, tmp_path, gap_end
+):
+    # A gap of zeros a failed pipelined write leaves in the compared tail. The
+    # owner's rule compares only the last MiB; a gap further back cannot come
+    # from the upload, which leaves at most a tail of writes unanswered (see
+    # test_write_error_then_a_stop_never_completes_a_gap).
     stub, local = server
     source = make_source(tmp_path, size=3 * TAIL)
+    source.write_bytes(source.read_bytes().replace(b"\0", b"\1"))  # gap != data
     data = source.read_bytes()
     staged_size = 3 * TAIL - BLOCK
     start = staged_size - gap_end - BLOCK

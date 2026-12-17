@@ -39,7 +39,7 @@ import time
 
 import paramiko
 from paramiko.hostkeys import HostKeyEntry, InvalidHostKey
-from paramiko.sftp import CMD_EXTENDED
+from paramiko.sftp import CMD_EXTENDED, CMD_STATUS, SFTPError
 
 from plasmasds_utility import _config, _files, _paths
 from plasmasds_utility.exceptions import (
@@ -603,6 +603,8 @@ _MODE = 0o644  # uploaded files: readable by everyone, so the web server can ser
 _DIRECTORY_MODE = 0o755
 _ERRORS = (paramiko.SSHException, OSError, EOFError)  # what a failed request raises
 _TAIL = 1024 * 1024  # bytes of a staged file compared before it is continued
+# Pipelined writes left unanswered at most: a failed one then lies in the tail.
+_UNANSWERED = _TAIL // _BLOCK
 _NAME_MAX = 255  # bytes in a file name on the server
 
 
@@ -1037,8 +1039,11 @@ def _send(sftp, source, staged, size, remote):
     otherwise it is removed and written anew. It is opened with ``r+``, which
     writes at explicit offsets: in append mode OpenSSH ignores the offset, and
     after a lost connection writes still queued on the server could repeat
-    data. Writes are pipelined; the last one waits for the answers to all of
-    them, so a write the server failed raises here.
+    data. Writes are pipelined, with at most :data:`_UNANSWERED` of them (one
+    tail) waiting for their answers; the last one waits for all, so a write the
+    server failed raises here. A failed write whose answer is never read, as the
+    connection drops or the upload is interrupted, thus lies in the tail the
+    next upload compares, and the gap it left is found.
     """
     offset = 0
     try:
@@ -1080,8 +1085,23 @@ def _send(sftp, source, staged, size, remote):
                 # read by the next request; unpipelined, this write reads them all.
                 file.set_pipelined(False)
             file.write(data)
+            _read_answers(file, _UNANSWERED)
             sent += len(data)
             callback(sent, size)
+
+
+def _read_answers(file, pending):
+    """Read the answers to the oldest pipelined writes until pending are left.
+
+    paramiko reads them only past 100 unanswered writes, more than a tail. A
+    write the server failed raises here. Answers come in order, as OpenSSH
+    sends them, so reading the oldest one drops no other.
+    """
+    requests = file._reqs  # paramiko keeps no public record of them
+    while len(requests) > pending:
+        kind, _ = file.sftp._read_response(requests.popleft())
+        if kind != CMD_STATUS:
+            raise SFTPError("Expected status")
 
 
 def _continues(sftp, source, staged, offset, size):
