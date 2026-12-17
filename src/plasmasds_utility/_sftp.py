@@ -668,8 +668,8 @@ def upload(
     int or None
         The modification time of the uploaded file on the server (the time its
         last data was written), or None if the server sent none. A replacement
-        whose data was written before the modification time of the file it
-        replaces, as a staged file finished in an earlier call can be, is given
+        whose data was written no later than the modification time of the file
+        it replaces, as a staged file finished in an earlier call can be, is given
         the later of this computer's current time and one second after that
         file's time, so users of the old file update to it.
 
@@ -770,8 +770,8 @@ def upload(
         mtime = attributes.st_mtime
         if existed and None not in (mtime, current.st_mtime):
             if mtime <= current.st_mtime:
-                # Written before the file it replaces (resumed from an earlier
-                # call, say): users with that file would never update to it.
+                # Written no later than the file it replaces (resumed from an
+                # earlier call, say): users with that file would not update to it.
                 mtime = max(int(_now()), current.st_mtime + 1)
                 sftp.utime(str(staged), (mtime, mtime))
         return existed, size, same_size, mtime

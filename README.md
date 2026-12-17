@@ -236,7 +236,7 @@ The name holds the size and the modification time (in nanoseconds) of the local 
 If a step fails, the message says which one, whether the file on the server is unchanged, and what may be left behind; a source file that changes during the upload is refused.
 Uploaded files are readable by everyone on the server (mode 0644, directories 0755), which public data needs to be served over HTTPS.
 The local copy is given the server's modification time, the time the last data was written: `get(key, update="if_newer")` does not download your own upload again, while other users' copies are older and are updated by `update="if_newer"` or `check_updates()`.
-A replacement whose data was written before the modification time of the file it replaces, as a staged file finished in an earlier call can be, gets the current time of your computer instead, or one second after the old file's time if that is later, so users of the old file still update to it.
+A replacement whose data was written no later than the modification time of the file it replaces, as a staged file finished in an earlier call can be, gets the current time of your computer instead, or one second after the old file's time if that is later, so users of the old file still update to it.
 
 An upload that fails is tried again up to three times, and each attempt continues where the last one stopped.
 If it still fails, or is interrupted, the staged file is kept on the server, and the error message names it.
