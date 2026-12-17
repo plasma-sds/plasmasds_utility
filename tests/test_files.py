@@ -293,8 +293,37 @@ def test_file_system_without_locks_only_warns(home, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="plasmasds_utility"):
         with _files.locked(target):
             pass
-    assert "does not support locks" in caplog.text
+    assert "are not kept apart" in caplog.text
     assert list(home.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root"
+)
+def test_read_only_lock_file_that_cannot_be_locked_only_warns(
+    home, monkeypatch, caplog
+):
+    # NFS refuses an exclusive lock on a file opened read-only (EBADF): a lock
+    # file left by another user then must not block the download.
+    import fcntl
+
+    try_lock = _files._try_lock
+
+    def nfs(fd):
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        try_lock(fd)
+
+    monkeypatch.setattr(_files, "_try_lock", nfs)
+    target = home / "a.bin"
+    lock = _files.lock_path(target)
+    lock.touch()
+    lock.chmod(0o444)
+    with caplog.at_level(logging.WARNING, logger="plasmasds_utility"):
+        with _files.resuming(target, 3, 5) as resumed:
+            resumed.file.write(b"abc")
+    assert target.read_bytes() == b"abc"
+    assert "are not kept apart" in caplog.text
 
 
 def test_lock_file_that_cannot_be_removed_does_not_fail_the_write(home, monkeypatch):

@@ -76,9 +76,11 @@ def _acquire(path, target):
     """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     for _ in range(_LOCK_TRIES):
+        read_only = False
         try:
             fd = os.open(path, flags, 0o666)
         except PermissionError as error:
+            read_only = True
             # Left by another user in a shared folder, say: a lock needs no
             # write access to its file.
             try:
@@ -95,11 +97,13 @@ def _acquire(path, target):
             os.close(fd)
             if error.errno in _CONTENDED:
                 raise _in_use(target) from error
-            if error.errno in _UNSUPPORTED:
+            # NFS refuses an exclusive lock on a file opened read-only (EBADF).
+            if error.errno in _UNSUPPORTED or (
+                read_only and error.errno == errno.EBADF
+            ):
                 logger.warning(
-                    "cannot lock %s (%s): the file system does not support locks, "
-                    "so two processes downloading this file at once are not "
-                    "kept apart",
+                    "cannot lock %s (%s), so two processes downloading this "
+                    "file at once are not kept apart",
                     path,
                     error,
                 )
