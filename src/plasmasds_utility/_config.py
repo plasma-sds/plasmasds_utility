@@ -47,6 +47,10 @@ _APP = "plasmasds"
 _WINDOWS = os.name == "nt"
 CONFIG_FILE = "config.json"
 LOG_FILE = "plasmasds.log"
+# Seconds by which a server time must exceed a local time to count as newer:
+# FAT and exFAT store times in 2-second steps, which would otherwise make some
+# files look newer on every check.
+NEWER_BY = 2
 
 logger = logging.getLogger("plasmasds_utility")
 
@@ -592,11 +596,12 @@ def _duration(seconds):
     return f"{minutes // 60} h {minutes % 60} min"
 
 
-def progress(verb, name, total):
+def progress(verb, name, total, done=0):
     """Report the progress of a transfer of 50 MB or more; return its callback.
 
-    When called, prints a start line (see :func:`notice`) with the size; the
-    first one in a process also gives the command that follows the log file.
+    When called, prints a start line (see :func:`notice`) with the size, and
+    where a resumed transfer starts; the first one in a process also gives the
+    command that follows the log file.
     The returned callback takes the bytes transferred so far (and ignores a
     second argument, as paramiko passes the total too). It logs a line at INFO
     each time another 10 % is done, and a status line (see :func:`notice`) with
@@ -604,8 +609,8 @@ def progress(verb, name, total):
     when at least 60 seconds have passed since the last one. The callback runs
     only when data arrives, so a stalled transfer prints nothing until its
     timeout ends the attempt (with a warning). Smaller transfers, and those of
-    unknown size, report nothing. A retried transfer starts again from zero, so
-    it reports again from its start line, with the speed of that attempt.
+    unknown size, report nothing. Each attempt of a transfer reports again from
+    its start line, with the speed of that attempt.
 
     Parameters
     ----------
@@ -615,6 +620,9 @@ def progress(verb, name, total):
         What is transferred, for the messages.
     total : int or None
         The size in bytes, or None if unknown.
+    done : int, default 0
+        The bytes already there when a resumed transfer starts; the callback
+        counts them in, and the start line names them from 1 MB on.
 
     Returns
     -------
@@ -625,12 +633,15 @@ def progress(verb, name, total):
     if not total or total < _PROGRESS_SIZE:
         return lambda done, _total=None: None
     start_line = f"{verb} {name} ({total // 1_000_000} MB)"
+    if done >= 1_000_000:  # less is not worth a mention, nor "0 MB"
+        start_line += f", resuming from {done // 1_000_000} MB"
+    resumed = done
     if not _hinted:
         _hinted = True
         start_line += f"; to follow the progress in the log: {_follow_hint()}"
     notice(start_line)
     start = last = _clock()
-    reported = 0  # tenths logged so far
+    reported = min(done * 10 // total, 10)  # tenths logged so far
 
     def report(done, _total=None):
         nonlocal reported, last
@@ -646,9 +657,9 @@ def progress(verb, name, total):
                 total // 1_000_000,
             )
         now = _clock()
-        if now - last >= _STATUS_EVERY and done < total:
+        if now - last >= _STATUS_EVERY and resumed < done < total:
             last = now
-            speed = done / (now - start)  # bytes per second; data has arrived
+            speed = (done - resumed) / (now - start)  # bytes per second
             notice(
                 f"{verb} {name}: {done // 1_000_000} of {total // 1_000_000} MB "
                 f"({done * 100 // total} %), {_speed(speed)}, about "

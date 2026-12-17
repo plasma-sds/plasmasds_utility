@@ -30,6 +30,7 @@ def test_defaults_have_the_expected_keys_and_types():
         "user": str,
         "private_root": str,
         "public_root": str,
+        "staging_root": str,
         "public_url": str,
         "host_keys": list,
         "ssh_key": str,

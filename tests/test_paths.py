@@ -2,7 +2,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from plasmasds_utility import PathError, _paths
+from plasmasds_utility import ConfigError, PathError, _paths
 
 VALID_KEYS = {
     "a.h5": ("a.h5",),
@@ -102,6 +102,7 @@ def test_local_path_rejects_invalid_keys(home, key, reason):
 SETTINGS = {
     "private_root": "private_html",
     "public_root": "public_html",
+    "staging_root": ".plasmasds_partial",
     "public_url": "https://deep.reak.bme.hu/~data",
 }
 
@@ -175,3 +176,70 @@ def test_public_url_percent_encodes_the_key(key, encoded):
 def test_public_url_rejects_invalid_keys(key, reason):
     with pytest.raises(PathError, match="invalid data key"):
         _paths.public_url(SETTINGS, "renate-od", key)
+
+
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("key", ["x.h5", "a/x.h5", "a/b/c/x.h5"])
+def test_staged_path_mirrors_the_target_below_the_staging_root(private, key):
+    remote = (_paths.private_remote if private else _paths.public_remote)(
+        SETTINGS, "renate-od", key
+    )
+    staged = _paths.staged_path(SETTINGS, remote, 12, 345)
+    assert staged.parent == PurePosixPath(".plasmasds_partial", remote.parent)
+    assert staged.name == f".{remote.name}.12-345.part"
+
+
+def test_staged_paths_of_two_trees_prefixes_or_keys_differ():
+    remotes = [
+        _paths.private_remote(SETTINGS, "renate-od", "a/x.h5"),
+        _paths.public_remote(SETTINGS, "renate-od", "a/x.h5"),
+        _paths.private_remote(SETTINGS, "renate", "a/x.h5"),
+        _paths.private_remote(SETTINGS, "renate-od", "b/x.h5"),
+        _paths.private_remote(SETTINGS, "renate-od", "a/y.h5"),
+    ]
+    staged = {_paths.staged_path(SETTINGS, remote, 1, 2) for remote in remotes}
+    assert len(staged) == len(remotes)
+
+
+def test_staged_path_of_an_absolute_root_stays_below_the_staging_root():
+    settings = {**SETTINGS, "private_root": "/srv/data"}
+    remote = _paths.private_remote(settings, "renate-od", "a.h5")
+    assert _paths.staged_path(settings, remote, 1, 2) == PurePosixPath(
+        ".plasmasds_partial/srv/data/renate-od/.a.h5.1-2.part"
+    )
+
+
+@pytest.mark.parametrize("root", ["../elsewhere", "a/../../b", "/srv/../etc"])
+def test_staged_path_never_leads_out_of_the_staging_root(root):
+    settings = {**SETTINGS, "private_root": root}
+    remote = _paths.private_remote(settings, "renate-od", "a.h5")
+    with pytest.raises(PathError, match="out of the staging folder"):
+        _paths.staged_path(settings, remote, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "staging_root",
+    ["", ".", "..", "a/../b", "private_html", "public_html", "public_html/stage"],
+)
+@pytest.mark.parametrize("private", [True, False])
+def test_staging_root_in_a_served_tree_or_climbing_out_is_refused(
+    staging_root, private
+):
+    settings = {**SETTINGS, "staging_root": staging_root}
+    remote = (_paths.private_remote if private else _paths.public_remote)(
+        settings, "renate-od", "a/x.h5"
+    )
+    with pytest.raises(ConfigError, match="staging_root"):
+        _paths.staged_path(settings, remote, 1, 2)
+
+
+@pytest.mark.parametrize("staging_root", ["public_html2", "stage/public_html", "/srv"])
+def test_staging_root_beside_the_served_trees_is_accepted(staging_root):
+    settings = {**SETTINGS, "staging_root": staging_root}
+    for remote in (
+        _paths.private_remote(settings, "renate-od", "x.h5"),
+        _paths.public_remote(settings, "renate-od", "x.h5"),
+    ):
+        staged = _paths.staged_path(settings, remote, 1, 2)
+        assert not staged.is_relative_to(settings["private_root"])
+        assert not staged.is_relative_to(settings["public_root"])

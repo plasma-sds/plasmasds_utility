@@ -5,9 +5,9 @@ import os
 import re
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from plasmasds_utility import _config, _https, _paths, _sftp
+from plasmasds_utility import _config, _files, _https, _paths, _sftp
 from plasmasds_utility.exceptions import (
     AuthError,
     ConfigError,
@@ -124,10 +124,7 @@ def _explain_update():
     _config.notice(text)
 
 
-# Seconds by which the server time must exceed the local time to count as newer:
-# FAT and exFAT store times in 2-second steps, which would otherwise make some
-# files look newer on every check.
-_TOLERANCE = 2
+_TOLERANCE = _config.NEWER_BY  # see there
 
 
 def _newer(path, size, mtime):
@@ -466,6 +463,10 @@ class DataClient:
         public copy normally costs one question per file and process; use
         ``private=False`` to skip it, for example offline).
 
+        A private download that fails or is interrupted keeps what it received
+        in a partial file next to the local copy, and the next ``get`` of the
+        same server file continues it (see :meth:`remove_partial_files`).
+
         The environment variable ``PLASMASDS_SERVER_ACCESS`` limits which servers
         are contacted, for CI and machines without network:
 
@@ -507,8 +508,9 @@ class DataClient:
             the private server may not be contacted (``PLASMASDS_SERVER_ACCESS``).
         TransferError
             If the private server fails, other than by the fallbacks above, the
-            file is not on the servers that were tried, or a requested check of a
-            local copy cannot be done.
+            file is not on the servers that were tried, a requested check of a
+            local copy cannot be done, or another process is downloading the
+            same private file.
         ConfigError
             As for :meth:`client_dir`, if the configured SSH key is missing or
             unreadable, or if ``PLASMASDS_SERVER_ACCESS`` has another value than
@@ -547,7 +549,11 @@ class DataClient:
             else:
                 try:
                     return _sftp.download(
-                        settings, remote, private_path, use_cache=not refresh
+                        settings,
+                        remote,
+                        private_path,
+                        use_cache=not refresh,
+                        if_missing=True,
                     )
                 except (AuthError, _sftp.NotOnServerError) as error:
                     if private:
@@ -600,6 +606,74 @@ class DataClient:
             f"{key!r} is not on disk, and no server is contacted "
             f"({_config.server_access_note()})"
         )
+
+    def remove_partial_files(self, *, dry_run=False, server=False):
+        """Remove the partial files that interrupted transfers left behind.
+
+        A private download that fails or is interrupted keeps what it received
+        in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
+        and the next download of that file continues it. This removes such
+        files, and the lock files ``.<name>.lock`` that a process stopped
+        mid-download may leave, everywhere below :meth:`client_dir`. Links to
+        folders are followed, as by :meth:`check_updates`: each real folder is
+        searched once, and a link to a folder that contains the client
+        directory is skipped. A file that a running download, in this or
+        another process, is writing is skipped. Nothing else is touched.
+
+        With ``server=True`` it also removes this client's staged files on the
+        server: an upload that fails or is interrupted keeps them in the
+        staging folder (see :meth:`upload`), below
+        ``<staging_root>/<private_root>/<prefix>/`` and
+        ``<staging_root>/<public_root>/<prefix>/``. Only files named
+        ``.<name>.<size>-<mtime_ns>.part`` and not modified for at least an
+        hour are removed: SFTP has no locks, so a younger one may be an upload
+        in progress, also of another user.
+
+        Parameters
+        ----------
+        dry_run : bool, default False
+            True only lists the files, including those of running downloads
+            and staged files younger than an hour, and removes nothing.
+        server : bool, default False
+            True also removes the staged files on the server, over SFTP.
+
+        Returns
+        -------
+        list
+            The files removed, or with ``dry_run`` the files found: the local
+            ones (:class:`pathlib.Path`), sorted, followed by those on the
+            server (:class:`pathlib.PurePosixPath`), sorted.
+
+        Raises
+        ------
+        ConfigError
+            As for :meth:`client_dir`; with ``server=True`` also as for
+            :meth:`upload`.
+        AuthError
+            With ``server=True``, as for :meth:`upload`, also at once, before
+            anything is removed, if ``PLASMASDS_SERVER_ACCESS`` is
+            ``"public"`` or ``"local"``.
+        TransferError
+            With ``server=True``, if the server cannot be asked or a staging
+            folder cannot be listed; the local files are removed first.
+        PathError
+            With ``server=True``, if a configured root has a ``..`` part.
+        """
+        folders = []
+        if server:
+            settings = _config.settings()
+            folders = [
+                _paths.staging_folder(
+                    settings, PurePosixPath(settings[root], self.prefix)
+                )
+                for root in ("private_root", "public_root")
+            ]
+            _sftp.check_access(folders[0])
+        removed = _files.remove_leftovers(self.client_dir(), dry_run=dry_run)
+        staged = []
+        for folder in folders:
+            staged += _sftp.remove_staged(settings, folder, dry_run=dry_run)
+        return removed + sorted(staged)
 
     def check_updates(self):
         """Check every local data file against its server and download newer ones.
@@ -775,10 +849,22 @@ class DataClient:
         file, never a partial one. Do not upload the same key from two places at
         once: one of two simultaneous replacements can be lost (#29).
 
+        The file is written to a staged file in the staging folder on the server
+        first (``<staging_root>/<tree>/<prefix>/<folders of key>/``, named
+        ``.<name>.<size>-<mtime_ns>.part`` after the local file), and renamed to
+        ``key`` when complete. An upload that fails or is interrupted keeps the
+        staged file, and the next upload of the same, unchanged local file
+        continues it, after comparing its last MiB with the local file. A staged
+        file that differs, is larger than the local file, belongs to another
+        version of it, or had a write error is removed.
+        :meth:`remove_partial_files` with ``server=True`` removes staged files
+        left behind.
+
         The uploaded file is readable by everyone on the server (mode 0644), which
         public data needs to be downloadable over HTTPS. Its modification time on
-        the server is the time of the upload; the local copy is given the same
-        time, so ``get(key, update="if_newer")`` does not download it again.
+        the server is the time its last data was written; the local copy is given
+        the same time, so ``get(key, update="if_newer")`` does not download it
+        again.
 
         Parameters
         ----------
@@ -801,13 +887,16 @@ class DataClient:
         ValueError
             If ``private`` is not True or False.
         PathError
-            If ``key`` or ``archive_to`` is invalid, they are the same key, or the
-            local copy is missing, cannot be read, or changes during the upload.
+            If ``key`` or ``archive_to`` is invalid, they are the same key, the
+            local copy is missing, cannot be read, or changes during the upload,
+            its staged file name would be longer than 255 bytes, or a configured
+            root has a ``..`` part.
         TransferError
             If something is at ``archive_to`` already, a folder is at ``key``, the
             server refuses a step, or the upload fails after the retries. The
             message says which step failed, whether the file on the server is
-            unchanged, and what may be left on the server.
+            unchanged, and what may be left on the server, such as a staged file
+            the next upload continues.
         AlreadyOnServerError
             If the file is on the server and ``archive_to`` is not given; nothing
             was replaced. A :class:`TransferError`, so a client uploading
@@ -817,7 +906,8 @@ class DataClient:
             public data need it too. Also at once, without connecting, if
             ``PLASMASDS_SERVER_ACCESS`` is ``"public"`` or ``"local"``.
         ConfigError
-            As for :meth:`get`.
+            As for :meth:`get`; also if ``staging_root`` is empty, has a ``..``
+            part, or lies in ``private_root`` or ``public_root``.
 
         Examples
         --------

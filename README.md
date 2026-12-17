@@ -82,7 +82,7 @@ It returns the first of these it finds:
 
 A local private copy is returned straight away, without contacting a server.
 A local public copy is returned once the private server has been asked for the file, at most once per file and session, because private data comes first; `private=False` skips that; on a machine without network, set `PLASMASDS_SERVER_ACCESS=local` (see [Using it in a client package](https://github.com/plasma-sds/plasmasds_utility#using-it-in-a-client-package)).
-Downloads are written to a temporary file and moved into place only when complete, and the local file keeps the server's modification time.
+Downloads are written to a partial file next to the target and moved into place only when complete, and the local file keeps the server's modification time.
 
 To choose the source, pass `private`:
 
@@ -135,8 +135,36 @@ plasmasds_utility: downloading private_html/bolometer/aug-axuv/raytransfer/raytr
 On Windows the command is `Get-Content -Wait -Tail 20 '<log file>'`, in PowerShell.
 The log also gets a line every 10 %.
 A transfer that stops receiving data fails after 30 seconds without data and is tried again, with a warning.
-A transfer that fails starts again from the beginning, up to three times; resuming is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
-Processes that ask for the same missing file at the same time each download it, so when many processes run in parallel, get the files they need once before starting them.
+A private download (SFTP) that fails is tried again up to three times, and each attempt continues where the last one stopped.
+If it still fails, or is interrupted (Ctrl-C, or a job stopped at its time limit), what arrived is kept in a partial file next to the target, `.<name>.<size>-<mtime>.part`, named after the size and modification time of the server file; the error message names it.
+The next `get` of that file continues it.
+If the server file has changed since, the partial file is removed and the download starts again from the beginning.
+The same happens when it changes during a transfer that runs to the end.
+A transfer cut short after such a change keeps a partial file that mixes both versions; it is continued only if the server gets the old version back with the same size and modification time.
+A change that keeps both the size and the modification time to the second cannot be told apart, so the partial file of the old version is then continued.
+Files whose name is too long for the partial file name (longer than 224 to 236 bytes, depending on the size of the file), and files on a server that gives no modification time, are downloaded from the beginning each time.
+A public download (HTTPS) that fails starts again from the beginning, up to three times; resuming it is planned in [#22](https://github.com/plasma-sds/plasmasds_utility/issues/22).
+Uploads resume as well (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
+
+Partial files of files no longer needed stay until they are removed:
+
+```python
+data.remove_partial_files(dry_run=True)  # list them
+data.remove_partial_files()  # remove them; returns the files removed
+data.remove_partial_files(server=True)  # also staged uploads on the server
+```
+
+It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
+With `server=True` it also removes staged files of uploads on the server (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
+A lock file is always empty, so a file with content under that name is left alone.
+
+While a private file is downloaded, a lock file `.<name>.lock` next to it keeps other processes from downloading the same file.
+A second process gets a `TransferError` saying that another process is downloading the file, and can try again once it has finished.
+The lock ends with the download, or with the process that holds it.
+On network file systems (NFS, Lustre, GPFS) the lock may not keep processes on different machines apart.
+Downloads of the same server file then write the same bytes to the same places in one partial file, so the result is still correct, but the file may be transferred more than once.
+Processes that ask for the same missing public file at the same time each download it.
+So when many processes run in parallel, get the files they need once before starting them.
 
 ### Private data
 
@@ -202,13 +230,33 @@ data.on_server(key)  # the private server
 data.on_server(key, private=False)  # the public server, over HTTPS
 ```
 
-The file is uploaded to a temporary name next to its target (`.<name>.<random>.part`) and renamed into place only when complete, so people downloading it get either the complete old or the complete new file.
+The file is first written to a staged file in a staging folder on the server, outside the folders the web server serves, and renamed into place only when complete, so people downloading it get either the complete old or the complete new file.
+The staging folder is `.plasmasds_partial` in the SSH user's home (the setting `staging_root`); below it, the staged file's path mirrors its target: `private_html/renate-od/a/x.h5` is staged as `.plasmasds_partial/private_html/renate-od/a/.x.h5.<size>-<mtime_ns>.part`.
+The name holds the size and the modification time (in nanoseconds) of the local file.
 If a step fails, the message says which one, whether the file on the server is unchanged, and what may be left behind; a source file that changes during the upload is refused.
 Uploaded files are readable by everyone on the server (mode 0644, directories 0755), which public data needs to be served over HTTPS.
-The local copy is given the server's modification time, the time of the upload: `get(key, update="if_newer")` does not download your own upload again, while other users' copies are older and are updated by `update="if_newer"` or `check_updates()`.
+The local copy is given the server's modification time, the time the last data was written: `get(key, update="if_newer")` does not download your own upload again, while other users' copies are older and are updated by `update="if_newer"` or `check_updates()`.
+A replacement whose data was written no later than the modification time of the file it replaces, as a staged file finished in an earlier call can be, gets the current time of your computer instead, or a time more than 2 seconds after the old file's if that is later, so users of the old file still update to it with `update="if_newer"`.
 
-**For whoever manages the server:** the utility never deletes files on the server.
-A `.part` file left behind by a failed or interrupted upload (the message names it) can be deleted by hand; in the public tree it can also be downloaded until then.
+An upload that fails is tried again up to three times, and each attempt continues where the last one stopped.
+If it still fails, or is interrupted, the staged file is kept on the server, and the error message names it.
+A staged file is removed instead when the server refuses the archive or the rename step, or when the local file changes during the upload; the next upload then sends the whole file again.
+The next upload of the same local file continues it, as long as the local file keeps its size and modification time.
+A local file changed in a way that keeps both, for example rewritten with `cp -p` or `rsync -t`, is taken for the same file: only its last MiB is compared, so a change before that mixes old and new data on the server; remove the staged file first, by hand or, an hour after it last changed, with `data.remove_partial_files(server=True)`.
+Before continuing, the utility reads back the last MiB of the staged file and compares it with the local file; a staged file that differs, or is larger than the local file, is removed and the upload starts again from the beginning.
+A staged file of an earlier version of the local file is removed by the next upload of that key.
+So is one the server reported a write error for (a full disk, for example), as it may have a gap.
+Two uploads of one key at once, from copies with the same size and modification time on two machines, write to the same staged file; like other simultaneous uploads of one key, this is not supported.
+A file whose name is longer than 215 to 227 bytes, depending on the size of the file, cannot be uploaded, as the staged name adds the size and the modification time.
+
+Staged files of uploads given up stay on the server until they are removed with `data.remove_partial_files(server=True)`.
+It removes this client's staged files in both trees, but only those not changed for at least an hour: the server has no locks, so a younger one may be an upload still running, also of another user.
+With `dry_run=True` it lists them all, also the younger ones, and removes nothing.
+
+**For whoever manages the server:** the utility deletes nothing on the server except its own staged files in the staging folder, and an archive name it made itself when the replacement then fails.
+The staging folder must be on the same file system as the private and the public tree, because a staged file is moved into place by a rename.
+An upload refuses a `staging_root` that is empty, has a `..` part, or lies inside `private_root` or `public_root`; a relative and an absolute path are not compared.
+Staged files can also be deleted by hand, once no upload is writing them.
 An archive name that a failed upload says may be left is a second name of the live file if both have the same content: delete it, never write over it in place, because writing over one name changes both.
 
 ## Where files go
@@ -278,7 +326,7 @@ You can also edit it by hand:
 }
 ```
 
-The other settings it may override are `host`, `port`, `user`, `private_root`, `public_root`, `public_url` and `host_keys`; a value must have the same type as the default.
+The other settings it may override are `host`, `port`, `user`, `private_root`, `public_root`, `staging_root`, `public_url` and `host_keys`; a value must have the same type as the default.
 What each one means, and how server paths are built from them, is explained in the packaged [`defaults.toml`](https://github.com/plasma-sds/plasmasds_utility/blob/master/src/plasmasds_utility/data/defaults.toml).
 An invalid value stops the utility with a `ConfigError` that names the file and the setting.
 An unknown setting is ignored with a warning, so a file written by a newer version still works with an older one.
@@ -330,6 +378,8 @@ The usual failures:
 - **"CERTIFICATE_VERIFY_FAILED" for public data:** a network that inspects HTTPS traffic replaces the server's certificate; ask the network's admins, or use another network.
 - **"not contacting the server over SFTP"**, **"not contacting the public server"** or **"no server is contacted":** `PLASMASDS_SERVER_ACCESS` is `public` or `local`, or `CI` is set; the message says which.
   Unset it, or set it to `all`, to use the servers.
+- **"another process is downloading …":** another Python process (another notebook kernel, say) is downloading the same private file; try again once it has finished.
+  The lock ends with that process, so stopping it also frees the file.
 - **"the test file … is missing":** the server was reached; tell the server's admins.
   (For them: the check needs `plasmasds_utility/test/connection_test.txt` in both trees, with the content `plasmasds_utility connection test`; the tests use the same folder for files of their own, which they remove themselves.)
 
