@@ -612,10 +612,11 @@ class DataClient:
         """Remove the partial files that interrupted transfers left behind.
 
         A download that fails or is interrupted, private or public, keeps what
-        it received in a partial file next to its target, ``.<name>.<size>-<mtime>.part``,
-        and the next download of that file continues it. This removes such
-        files, and the lock files ``.<name>.lock`` that a process stopped
-        mid-download may leave, everywhere below :meth:`client_dir`. Links to
+        it received in a partial file next to its target,
+        ``.<name>.<size>-<mtime>.part``, and the next download of that file
+        continues it. This removes such files, and the lock files
+        ``.<name>.lock`` that a process stopped mid-download may leave,
+        everywhere below :meth:`client_dir`. Links to
         folders are followed, as by :meth:`check_updates`: each real folder is
         searched once, and a link to a folder that contains the client
         directory is skipped. A file that a running download, in this or
