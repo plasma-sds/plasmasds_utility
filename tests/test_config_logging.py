@@ -371,3 +371,29 @@ def test_windows_check_switches_colours_on_in_a_console():
     finally:
         kernel32.SetConsoleMode(handle, original.value)
         console.close()
+
+
+@pytest.mark.parametrize("done", [1, 32768, MB - 1])
+def test_start_line_never_says_resuming_from_0_mb(clock, capsys, done):
+    _config.progress("downloading", "big.h5", 200 * MB, done=done)
+    assert "0 MB" not in capsys.readouterr().err.replace("200 MB", "")
+
+
+def test_resumed_progress_counts_the_bytes_already_there(clock, capsys, caplog):
+    caplog.set_level(logging.INFO, logger="plasmasds_utility")
+    report = _config.progress("downloading", "big.h5", 200 * MB, done=100 * MB)
+    assert capsys.readouterr().err.startswith(
+        "plasmasds_utility: downloading big.h5 (200 MB), resuming from 100 MB"
+    )
+    clock.now = 60
+    report(160 * MB)
+    # The speed and the time left are those of this attempt: 60 MB in 60 s.
+    assert capsys.readouterr().err == (
+        "plasmasds_utility: downloading big.h5: 160 of 200 MB (80 %), 1.0 MB/s, "
+        "about 40 s left\n"
+    )
+    # Only the tenths reached in this attempt are logged.
+    assert progress_lines(caplog) == [
+        "downloading big.h5: 80 % (160 of 200 MB)",
+        "downloading big.h5: 160 of 200 MB (80 %), 1.0 MB/s, about 40 s left",
+    ]

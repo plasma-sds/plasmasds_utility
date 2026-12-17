@@ -13,6 +13,7 @@ from plasmasds_utility import (
     PathError,
     TransferError,
     _config,
+    _paths,
     _sftp,
 )
 
@@ -90,11 +91,43 @@ def test_server_refuses_and_drops_on_request(raw, sftp_server):
     assert (root / "a").exists()
 
 
+def test_server_opens_r_plus_without_creating_or_truncating(raw):
+    sftp, root = raw
+    with pytest.raises(FileNotFoundError):
+        sftp.open("missing", "r+b")
+    sftp.putfo(io.BytesIO(b"abcdef"), "a")
+    with sftp.open("a", "r+b") as file:
+        file.seek(2)
+        file.write(b"XY")
+    assert (root / "a").read_bytes() == b"abXYef"
+
+
+def test_server_records_writes_and_fails_or_cuts_them_on_request(raw, sftp_server):
+    sftp, root = raw
+    sftp_server.write_fail["a"] = 3
+    with sftp.open("a", "wb") as file:
+        file.write(b"abc")
+        with pytest.raises(OSError):
+            file.write(b"def")  # unpipelined: the status is read at once
+        file.seek(6)
+        file.write(b"ghi")
+    assert sftp_server.writes["a"] == [(0, 3), (6, 3)]
+    assert (root / "a").read_bytes() == b"abc\0\0\0ghi"  # a gap
+    sftp_server.write_cut["b"] = 4
+    with pytest.raises((OSError, EOFError, paramiko.SSHException)):
+        with sftp.open("b", "wb") as file:
+            file.write(b"abc")
+            file.write(b"def")
+    assert (root / "b").read_bytes() == b"abcd"
+    assert sftp_server.write_cut == {}
+
+
 # Uploads.
 
 REMOTE = PurePosixPath("private_html/renate-od/a/x.h5")
 ARCHIVE = PurePosixPath("private_html/renate-od/archive/1.0/a/x.h5")
 FAILED = (paramiko.SFTP_FAILURE, paramiko.SFTP_PERMISSION_DENIED)
+STAGING = PurePosixPath(".plasmasds_partial", REMOTE.parent)
 
 
 @pytest.fixture
@@ -133,6 +166,21 @@ def upload(source, **kwargs):
     return _sftp.upload(_config.settings(), source, REMOTE, **kwargs)
 
 
+def staged_of(source):
+    """The staged file of the local file source, as it is now."""
+    status = source.stat()
+    return _paths.staged_path(
+        _config.settings(), REMOTE, status.st_size, status.st_mtime_ns
+    )
+
+
+def make_folders(server):
+    """Make the folders of REMOTE and its staged file, so chmod is only the file's."""
+    stub, local = server
+    local(REMOTE).parent.mkdir(parents=True, exist_ok=True)
+    local(STAGING).mkdir(parents=True, exist_ok=True)
+
+
 def leftovers(server):
     stub, local = server
     return sorted(p.name for p in Path(stub.root).rglob("*.part"))
@@ -143,14 +191,13 @@ def test_upload_creates_directories_and_the_file(server, source, sleeps):
     mtime = upload(source)
     assert local(REMOTE).read_bytes() == b"new data"
     assert mtime == int(local(REMOTE).stat().st_mtime)  # SFTP sends whole seconds
+    folders = ["private_html", "private_html/renate-od", "private_html/renate-od/a"]
+    staging = [".plasmasds_partial", *(f".plasmasds_partial/{f}" for f in folders)]
     assert stub.modes == {
-        "private_html": 0o755,
-        "private_html/renate-od": 0o755,
-        "private_html/renate-od/a": 0o755,
-        **{name: 0o644 for name in stub.modes if name.endswith(".part")},
+        **{folder: 0o755 for folder in folders + staging},
+        str(staged_of(source)): 0o644,
     }
-    assert sorted(stub.modes.values()) == [0o644, 0o755, 0o755, 0o755]
-    assert stub.operations["mkdir"] == 3  # private_html, renate-od, a
+    assert stub.operations["mkdir"] == len(folders + staging)
     assert stub.operations["rename"] == 1
     assert leftovers(server) == []
     assert sleeps == []
@@ -226,33 +273,37 @@ def test_denied_upload_is_not_retried(server, source, sleeps, operation):
 
 def test_failing_upload_is_retried_then_reported(server, source, sleeps):
     stub, local = server
-    local(REMOTE).parent.mkdir(parents=True)  # chmod: only the file's
+    make_folders(server)
     stub.refused["chmod"] = paramiko.SFTP_FAILURE
-    with pytest.raises(TransferError, match="cannot upload .* after 3 attempts"):
+    with pytest.raises(TransferError, match="cannot upload .* after 3 attempts") as e:
         upload(source)
-    assert stub.operations["write"] == 3
+    assert f"the staged file {staged_of(source)} may be kept" in str(e.value)
+    assert stub.operations["chmod"] == 3
     assert sleeps == [1.0, 2.0]
-    assert leftovers(server) == []  # removed after each attempt
+    assert stub.writes[str(staged_of(source))] == [(0, 8)]  # sent once, then kept
+    assert local(staged_of(source)).read_bytes() == b"new data"
+    assert not local(REMOTE).exists()
 
 
 @pytest.mark.parametrize("operation", ["write", "chmod"])
 def test_dropped_upload_is_retried_and_cleaned_up(server, source, sleeps, operation):
     stub, local = server
-    local(REMOTE).parent.mkdir(parents=True)  # chmod: only the file's
+    make_folders(server)
     stub.drop.add(operation)
     upload(source)
     assert local(REMOTE).read_bytes() == b"new data"
-    assert stub.operations["write"] == 2
-    assert leftovers(server) == []  # the first attempt's file, removed by the second
+    assert len(sleeps) == 1
+    assert leftovers(server) == []  # the staged file was renamed into place
 
 
-def test_temporary_file_left_by_a_lost_connection_is_named(server, source, sleeps):
+def test_staged_file_left_by_a_lost_connection_is_named(server, source, sleeps):
     stub, local = server
-    local(REMOTE).parent.mkdir(parents=True)  # chmod: only the file's
+    make_folders(server)
     stub.drop.add("chmod")
-    with pytest.raises(TransferError, match=r"\.x\.h5\.\w+\.part may be left"):
+    with pytest.raises(TransferError, match="continues it") as error:
         upload(source, attempts=1)
-    assert len(leftovers(server)) == 1
+    assert f"the staged file {staged_of(source)} may be kept" in str(error.value)
+    assert leftovers(server) == [staged_of(source).name]
 
 
 def test_server_without_hard_links_is_reported(existing, source, sleeps):
@@ -261,7 +312,7 @@ def test_server_without_hard_links_is_reported(existing, source, sleeps):
     with pytest.raises(TransferError, match="does not support hard links") as error:
         upload(source, archive_to=ARCHIVE)
     assert "appear" not in str(error.value)
-    assert "server file is unchanged, and the temporary file was removed" in str(
+    assert "server file is unchanged, and the staged file was removed" in str(
         error.value
     )
     assert local(REMOTE).read_bytes() == b"old data"
@@ -284,7 +335,8 @@ def test_failed_replace_removes_the_archive_name(existing, source, sleeps):
     stub.refused["posix-rename"] = paramiko.SFTP_FAILURE
     with pytest.raises(TransferError, match="but replacing .* failed") as error:
         upload(source, archive_to=ARCHIVE)
-    assert "temporary file was removed" in str(error.value)
+    assert "staged file was removed" in str(error.value)
+    assert "same file system" in str(error.value)  # OpenSSH's answer to EXDEV
     assert local(REMOTE).read_bytes() == b"old data"
     assert not local(ARCHIVE).exists()
     assert leftovers(existing) == []
@@ -294,8 +346,9 @@ def test_failed_replace_removes_the_archive_name(existing, source, sleeps):
 def test_file_appearing_during_the_upload_is_not_replaced(server, source, sleeps):
     stub, local = server
     stub.refused["rename"] = paramiko.SFTP_FAILURE  # as OpenSSH answers then
-    with pytest.raises(TransferError, match="appear on the server meanwhile"):
+    with pytest.raises(TransferError, match="appear on the server meanwhile") as e:
         upload(source)
+    assert "same file system" in str(e.value)  # the same answer as for EXDEV
     assert leftovers(server) == []
     assert stub.operations["rename"] == 1
 
@@ -305,7 +358,7 @@ def test_lost_connection_while_replacing_leaves_the_files(existing, source, slee
     stub.drop.add("posix-rename")
     with pytest.raises(TransferError, match="not known whether .* was replaced") as e:
         upload(source, archive_to=ARCHIVE)
-    assert "left on the server: private_html/renate-od/a/.x.h5." in str(e.value)
+    assert f"left on the server: {staged_of(source)}" in str(e.value)
     assert str(ARCHIVE) in str(e.value).split("left on the server")[1]
     assert local(REMOTE).read_bytes() == b"old data"
     assert local(ARCHIVE).read_bytes() == b"old data"  # kept: it may be the only copy
@@ -374,24 +427,24 @@ def test_interrupted_upload_names_what_may_be_left(
     monkeypatch.setattr(paramiko.SFTPClient, "posix_rename", interrupt)
     with pytest.raises(KeyboardInterrupt):
         upload(source, archive_to=ARCHIVE)
-    assert "was interrupted; this may be left on the server" in caplog.text
-    assert ".x.h5." in caplog.text
-    assert str(ARCHIVE) in caplog.text
+    assert "was interrupted" in caplog.text
+    assert f"the staged file {staged_of(source)} may be kept" in caplog.text
+    assert f"this may be left on the server: {ARCHIVE}" in caplog.text
     assert local(REMOTE).read_bytes() == b"old data"
 
 
 def test_interrupted_request_replaces_the_session(server, source, monkeypatch):
     stub, local = server
-    putfo = paramiko.SFTPClient.putfo
+    send = _sftp._send
     calls = []
 
-    def interrupt_once(sftp, *args, **kwargs):
+    def interrupt_once(*args):
         if not calls:
             calls.append(1)
             raise KeyboardInterrupt
-        return putfo(sftp, *args, **kwargs)
+        return send(*args)
 
-    monkeypatch.setattr(paramiko.SFTPClient, "putfo", interrupt_once)
+    monkeypatch.setattr(_sftp, "_send", interrupt_once)
     with pytest.raises(KeyboardInterrupt):
         upload(source)
     assert _sftp._sessions == {}
@@ -428,20 +481,17 @@ def test_denied_archive_folder_is_refused_before_sending(existing, source, sleep
     assert stub.operations["mkdir"] == 1
 
 
-def test_source_changed_during_the_upload_is_refused(server, source, monkeypatch):
+def test_source_changed_during_the_upload_is_refused(server, source):
     stub, local = server
-    putfo = paramiko.SFTPClient.putfo
 
-    def putfo_while_writing(sftp, *args, **kwargs):
-        result = putfo(sftp, *args, **kwargs)
+    def change_the_source(path, offset):
         with open(source, "ab") as file:
             file.write(b" and more")
-        return result
 
-    monkeypatch.setattr(paramiko.SFTPClient, "putfo", putfo_while_writing)
+    stub.on_write = change_the_source
     with pytest.raises(PathError, match="changed during the upload"):
         upload(source)
-    assert stub.operations["write"] == 1  # not retried
+    assert stub.operations["write"] == 2  # the open as r+ and as w: not retried
     assert leftovers(server) == []
     assert not local(REMOTE).exists()
 
@@ -464,7 +514,7 @@ def test_lost_connection_while_archiving_leaves_the_file_unchanged(
         upload(source, archive_to=ARCHIVE)
     assert "not known" not in str(error.value)
     assert f"{ARCHIVE} may now be on the server" in str(error.value)
-    assert "left on the server: private_html/renate-od/a/.x.h5." in str(error.value)
+    assert f"left on the server: {staged_of(source)}" in str(error.value)
     assert local(REMOTE).read_bytes() == b"old data"
 
 
@@ -498,3 +548,48 @@ def test_large_upload_logs_progress(server, source, monkeypatch, caplog):
     assert f"uploading {REMOTE}: 100 % (1 of 1 MB)" in [
         r.getMessage() for r in caplog.records
     ]
+
+
+# The staged name is predictable, so another upload or a cleanup may remove the
+# staged file. A rename whose answer is lost then counts as done only if the
+# file at the key is the staged file; otherwise the archive name is kept, as it
+# may be the only copy of the old file.
+
+
+OLD_TIME = 1_500_000_000
+
+
+@pytest.mark.parametrize("new", [b"new data", b"newer, longer data"])
+def test_staged_file_removed_before_a_failed_replace_keeps_the_archive(
+    existing, source, monkeypatch, new
+):
+    stub, local = existing
+    os.utime(local(REMOTE), (OLD_TIME, OLD_TIME))
+    source.write_bytes(new)  # b"new data" has the size of the old file
+
+    def remove_then_fail(sftp, old, new):
+        local(PurePosixPath(old)).unlink()
+        raise OSError("Failure")
+
+    monkeypatch.setattr(paramiko.SFTPClient, "posix_rename", remove_then_fail)
+    with pytest.raises(TransferError, match="not known whether .* was replaced") as e:
+        upload(source, archive_to=ARCHIVE)
+    assert f"left on the server: {ARCHIVE}" in str(e.value)
+    assert local(REMOTE).read_bytes() == b"old data"
+    assert local(ARCHIVE).read_bytes() == b"old data"
+
+
+def test_replace_done_but_unconfirmed_keeps_the_archive(existing, source, monkeypatch):
+    stub, local = existing
+    posix_rename = paramiko.SFTPClient.posix_rename
+
+    def rename_then_time_out(sftp, old, new):
+        posix_rename(sftp, old, new)
+        stub.denied.add(str(REMOTE))  # the check of the key fails too
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(paramiko.SFTPClient, "posix_rename", rename_then_time_out)
+    with pytest.raises(TransferError, match="not known whether .* was replaced"):
+        upload(source, archive_to=ARCHIVE)
+    assert local(ARCHIVE).read_bytes() == b"old data"
+    assert local(REMOTE).read_bytes() == b"new data"

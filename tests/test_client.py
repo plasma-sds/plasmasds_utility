@@ -496,7 +496,7 @@ def test_local_public_copy_asks_the_private_server_once(servers):
     place(client.local_path("a.h5", private=False), b"dummy")
     for _ in range(3):
         assert client.get("a.h5").read_bytes() == b"dummy"
-    assert servers.sftp.stats["private_html/renate-od/a.h5"] == 1
+    assert servers.sftp.opens["private_html/renate-od/a.h5"] == 1
 
 
 def test_get_falls_back_to_a_public_download(servers):
@@ -1244,3 +1244,35 @@ def test_check_updates_replaces_a_linked_file_and_keeps_its_target(servers, tmp_
     assert not linked.is_symlink()
     assert linked.read_bytes() == b"new!"
     assert elsewhere.read_bytes() == b"old!"
+
+
+def test_remove_partial_files_in_the_client_directory(home):
+    client = DataClient("renate-od")
+    target = client.local_path("a/x.h5")
+    partial = target.parent / ".x.h5.100-1519422481.part"
+    place(partial, b"partial")
+    place(target, b"data")
+    assert client.remove_partial_files(dry_run=True) == [partial]
+    assert partial.exists()
+    assert client.remove_partial_files() == [partial]
+    assert not partial.exists()
+    assert target.read_bytes() == b"data"
+    assert client.remove_partial_files() == []
+
+
+@pytest.mark.parametrize("private", [None, False])
+def test_get_says_another_process_is_downloading_a_public_file(
+    public_server, other_process, private
+):
+    # The lock now covers public downloads: get() must say so, and must not
+    # report the file as missing.
+    public_server.serve(
+        "/~data/renate-od/a.h5", {"body": b"data", "last_modified": LAST_MODIFIED}
+    )
+    client = DataClient("renate-od")
+    target = client.local_path("a.h5", private=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    assert other_process(target) is not None
+    with pytest.raises(TransferError, match="another process is downloading"):
+        client.get("a.h5", private=private)
+    assert not target.exists()

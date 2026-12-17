@@ -10,7 +10,11 @@ The ``http_server`` fixture is a local web server whose answers each test script
 """
 
 import collections
+import faulthandler
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -104,6 +108,58 @@ def http_server(monkeypatch):
     server.server_close()
 
 
+HUNG_TEST = 120  # seconds; the whole suite takes about 90
+HUNG_SUITE = 600  # seconds; before the 12-minute CI step limit, which may not hold
+SLOW_TEST = 5  # seconds; a test this slow is named on the terminal at once
+
+
+_terminal = []  # a copy of the terminal's descriptor, which capturing leaves alone
+
+
+def _say(text):
+    if _terminal:
+        _terminal[0].write(text)
+        _terminal[0].flush()
+
+
+def _end_hung_suite():
+    _say(f"\nthe test suite ran past {HUNG_SUITE} s; stacks:\n")
+    if _terminal:
+        faulthandler.dump_traceback(file=_terminal[0])
+    os._exit(1)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    reporter = config.pluginmanager.getplugin("terminalreporter")
+    if reporter is not None:
+        _terminal.append(os.fdopen(os.dup(reporter._tw._file.fileno()), "w"))
+        watchdog = threading.Timer(HUNG_SUITE, _end_hung_suite)
+        watchdog.daemon = True
+        watchdog.start()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Dump every thread's stack and exit if one test runs past HUNG_TEST.
+
+    Covers its fixtures' setup and teardown too, and names a test slower than
+    SLOW_TEST at once. A CI job that hits its time limit keeps no log, so a
+    hang would otherwise leave nothing to go on.
+    """
+    if not _terminal:
+        return (yield)
+    faulthandler.dump_traceback_later(HUNG_TEST, exit=True, file=_terminal[0])
+    start = time.monotonic()
+    try:
+        return (yield)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        took = time.monotonic() - start
+        if took > SLOW_TEST:
+            _say(f"\nslow test: {item.nodeid} took {took:.1f} s\n")
+
+
 ENV_VARIABLES = (
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -195,3 +251,42 @@ def sftp_server(tmp_path, home, ssh_keys):
     yield stub
     _sftp.close_all()
     stub.close()
+
+
+HOLD_LOCK = """
+import sys
+from pathlib import Path
+from plasmasds_utility import _files
+try:
+    with _files.locked(Path(sys.argv[1])):
+        print("locked", flush=True)
+        sys.stdin.read()
+except _files.FileInUseError:
+    print("in use", flush=True)
+"""
+
+
+@pytest.fixture
+def other_process():
+    """Start a process that takes the lock of a target and holds it until stopped.
+
+    Returns the process, or None if the lock was in use.
+    """
+    started = []
+
+    def start(target):
+        child = subprocess.Popen(
+            [sys.executable, "-c", HOLD_LOCK, str(target)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        started.append(child)
+        answer = child.stdout.readline()
+        assert answer in ("locked\n", "in use\n")
+        return child if answer == "locked\n" else None
+
+    yield start
+    for child in started:
+        child.kill()
+        child.wait()

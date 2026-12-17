@@ -17,9 +17,15 @@ missing key, a key with a passphrase that is not in the agent) raise
 later calls fail at once instead of trying again; the messages say so. A file found
 missing on the server is remembered the same way, so asking again costs nothing.
 
+A download that fails or is interrupted keeps what it received in a partial file
+next to its target, named after the server file's size and modification time; the
+next attempt or call continues it (see :func:`download`).
+
 Uploads never replace a file on the server unless it is archived under another name
 first, and readers on the server always see either the complete old file or the
-complete new one.
+complete new one. An upload is written to a staged file in the staging folder first;
+a failed or interrupted one keeps it, and the next upload of the same local file
+continues it (see :func:`upload`).
 
 One SFTP transfer runs at a time per process; parallel calls take turns.
 """
@@ -27,16 +33,15 @@ One SFTP transfer runs at a time per process; parallel calls take turns.
 import atexit
 import errno
 import os
-import secrets
 import stat as stat_module
 import threading
 import time
 
 import paramiko
 from paramiko.hostkeys import HostKeyEntry, InvalidHostKey
-from paramiko.sftp import CMD_EXTENDED
+from paramiko.sftp import CMD_EXTENDED, CMD_STATUS, SFTPError
 
-from plasmasds_utility import _config, _files
+from plasmasds_utility import _config, _files, _paths
 from plasmasds_utility.exceptions import (
     AlreadyOnServerError,
     AuthError,
@@ -45,6 +50,8 @@ from plasmasds_utility.exceptions import (
     PlasmasdsUtilityError,
     TransferError,
 )
+
+_BLOCK = 32768  # bytes per read, as paramiko's getfo
 
 
 class NotOnServerError(TransferError):
@@ -245,11 +252,25 @@ def forget(settings):
 
 
 def download(
-    settings, remote, target, *, use_cache=True, timeout=30, attempts=3, backoff=1.0
+    settings,
+    remote,
+    target,
+    *,
+    use_cache=True,
+    if_missing=False,
+    timeout=30,
+    attempts=3,
+    backoff=1.0,
 ):
-    """Download a private file over SFTP to target.
+    """Download a private file over SFTP to target, resuming an interrupted one.
 
-    The local file gets the server's modification time.
+    The data goes to a partial file next to target, named after the size and
+    modification time of the server file (``.<name>.<size>-<mtime>.part``). A
+    failed or interrupted download keeps it, and the next download of the same
+    server file, in this attempt or a later call, continues it; a partial file
+    of another version is removed. When complete, the file gets the server's
+    modification time and is moved over target. A lock file next to target
+    (``.<name>.lock``) keeps two processes from downloading it at once.
 
     Parameters
     ----------
@@ -262,11 +283,15 @@ def download(
         replaced only when the download is complete.
     use_cache : bool, default True
         False asks the server again for a file remembered as missing.
+    if_missing : bool, default False
+        True downloads nothing if target is a file when the transfer starts:
+        another thread of this process downloaded it while this one waited.
     timeout : float, default 30
         Seconds to wait for the connection, the login and each read.
     attempts : int, default 3
         How many times to try. Connection errors, timeouts and truncated transfers
-        are retried with a new session; the failures below are not.
+        are retried with a new session, from where the last attempt stopped; the
+        failures below are not.
     backoff : float, default 1.0
         Seconds to wait before the second attempt; the wait doubles after each one.
 
@@ -283,8 +308,9 @@ def download(
         same server raise it again without connecting.
     TransferError
         If the file is not on the server (``NotOnServerError``; remembered until Python
-        restarts), access to it is denied, or the download still fails after the
-        last attempt.
+        restarts), access to it is denied, the download still fails after the
+        last attempt (the message names the partial file kept), or another
+        process is downloading the same file (``FileInUseError``).
     ConfigError
         If the configured SSH key is missing, or a host key setting is invalid.
     PathError
@@ -292,37 +318,47 @@ def download(
     ValueError
         If ``attempts`` is less than 1.
     """
-    _run(
+    opened = []  # the partial files the attempts wrote to
+    fetched = _run(
         settings,
         remote,
-        lambda sftp: _fetch(sftp, remote, target),
+        lambda sftp: _fetch(sftp, remote, target, opened, if_missing),
         "download",
         timeout=timeout,
         attempts=attempts,
         backoff=backoff,
         use_cache=use_cache,
+        note=lambda: _files.kept_note(opened),
     )
-    _config.logger.info("downloaded %s to %s", remote, target)
+    if fetched:
+        _config.logger.info("downloaded %s to %s", remote, target)
     return target
 
 
-def _run(settings, remote, action, verb, *, timeout, attempts, backoff, use_cache):
+def _run(
+    settings,
+    remote,
+    action,
+    verb,
+    *,
+    timeout,
+    attempts,
+    backoff,
+    use_cache,
+    note=lambda: "",
+):
     """Call action(sftp) on a session for settings, with bounded retries.
 
     Opens or reuses the session, raises remembered failures at once, remembers
     new AuthErrors and NotOnServerError, and retries other connection failures with a
     new session. With ``use_cache`` false, a file remembered as missing is asked
-    for again. ``verb`` names the operation in messages. Returns the result of
+    for again. ``verb`` names the operation in messages; ``note()`` is added to
+    the message of the error after the last attempt. Returns the result of
     action.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}")
-    if _config.server_access() != "all":
-        # Not remembered in _unavailable: the environment may change.
-        raise AuthError(
-            f"not contacting the server over SFTP for {remote}: "
-            f"{_config.server_access_note()}"
-        )
+    check_access(remote)
     server = _server(settings)
     for attempt in range(1, attempts + 1):
         with _lock:
@@ -373,8 +409,29 @@ def _run(settings, remote, action, verb, *, timeout, attempts, backoff, use_cach
             time.sleep(backoff * 2 ** (attempt - 1))
     raise TransferError(
         f"cannot {verb} {remote} on {server[0]} after {attempts} "
-        f"attempt{'s' if attempts > 1 else ''}: {last_error}"
+        f"attempt{'s' if attempts > 1 else ''}: {last_error}{note()}"
     ) from last_error
+
+
+def check_access(remote):
+    """Raise AuthError if ``PLASMASDS_SERVER_ACCESS`` keeps SFTP from being used.
+
+    Parameters
+    ----------
+    remote : object
+        What would be asked for, for the message.
+
+    Raises
+    ------
+    AuthError
+        If ``PLASMASDS_SERVER_ACCESS`` is not ``"all"``.
+    """
+    if _config.server_access() != "all":
+        # Not remembered in _unavailable: the environment may change.
+        raise AuthError(
+            f"not contacting the server over SFTP for {remote}: "
+            f"{_config.server_access_note()}"
+        )
 
 
 def listdir(settings, remote_dir, *, timeout=30, attempts=3, backoff=1.0):
@@ -531,6 +588,10 @@ def stat(settings, remote, *, use_cache=True, timeout=30, attempts=3, backoff=1.
 _MODE = 0o644  # uploaded files: readable by everyone, so the web server can serve them
 _DIRECTORY_MODE = 0o755
 _ERRORS = (paramiko.SSHException, OSError, EOFError)  # what a failed request raises
+_TAIL = 1024 * 1024  # bytes of a staged file compared before it is continued
+# Pipelined writes left unanswered at most: a failed one then lies in the tail.
+_UNANSWERED = _TAIL // _BLOCK
+_NAME_MAX = 255  # bytes in a file name on the server
 
 
 def upload(
@@ -545,10 +606,26 @@ def upload(
 ):
     """Upload a local file to the server, never replacing a file unless archiving it.
 
-    The file is uploaded to a temporary name next to ``remote``
-    (``.<name>.<random>.part``), its size is confirmed and its mode set to 0644,
-    and only then is it renamed to ``remote``. Missing directories are created with
-    mode 0755.
+    The file is written to a staged file in the staging folder first (see
+    :func:`plasmasds_utility._paths.staged_path`): its path mirrors ``remote``
+    below ``staging_root``, and its name holds the size and modification time of
+    the local file, ``.<name>.<size>-<mtime_ns>.part``. Its size is confirmed and
+    its mode set to 0644, and only then is it renamed to ``remote``. Missing
+    folders, in the target tree and in the staging folder, are created with mode
+    0755.
+
+    An upload that fails or is interrupted keeps the staged file, and the next
+    upload of the same local file, in this attempt or a later call, continues
+    it. Before continuing, the last MiB of the staged file (or all of it, if
+    smaller) is read back and compared with the local file; a staged file that
+    differs, or is larger than the local file, is removed and the upload starts
+    over. A staged file of another version of the local file is removed, and so
+    is one the server reported a write error for (a full disk, say), because it
+    may have a gap. The staged file is also removed when the local file changes
+    during the upload, and when the server refuses the archive or the rename
+    step; the next upload then starts over. Nothing else on the server is
+    removed, except an archive name this upload made, when the replacement then
+    fails.
 
     Without ``archive_to``, an existing ``remote`` is refused, also one that appears
     during the upload. With ``archive_to``, an existing ``remote`` is first given
@@ -559,7 +636,7 @@ def upload(
     Parameters
     ----------
     settings : dict
-        The merged settings, as for :func:`download`.
+        The merged settings, as for :func:`download`; ``staging_root`` is used too.
     source : pathlib.Path
         The local file.
     remote : pathlib.PurePosixPath
@@ -567,15 +644,21 @@ def upload(
     archive_to : pathlib.PurePosixPath, optional
         Where to keep an existing ``remote``; must not exist.
     timeout, attempts, backoff
-        As for :func:`download`. Only the upload to the temporary name is retried;
-        archiving and renaming are tried once, because after a lost connection a
-        retry could not tell whether they had happened.
+        As for :func:`download`. Only the upload to the staged file is retried,
+        from where the last attempt stopped; archiving and renaming are tried
+        once, because after a lost connection a retry could not tell whether
+        they had happened.
 
     Returns
     -------
     int or None
-        The modification time of the uploaded file on the server (the time of the
-        upload), or None if the server sent none.
+        The modification time of the uploaded file on the server (the time its
+        last data was written), or None if the server sent none. A replacement
+        whose data was written no later than the modification time of the file
+        it replaces, as a staged file finished in an earlier call can be, is given
+        the later of this computer's current time and a time newer than that
+        file's by the rule of ``get(update="if_newer")``, so users of the old file
+        update to it.
 
     Raises
     ------
@@ -583,22 +666,25 @@ def upload(
         If ``remote`` exists and ``archive_to`` is not given, ``archive_to``
         exists, access is denied, the server cannot make hard links, or the upload
         still fails after the last attempt. The message says which step failed
-        and whether the file at ``remote`` is unchanged; the temporary file and a
-        new archive name are removed when that is safe, or else named. (A rename
-        the server reports as failed but did, its answer lost, counts as done,
-        with a warning.)
+        and whether the file at ``remote`` is unchanged. A staged file the next
+        upload continues is named as kept; after a failed rename the staged file
+        and a new archive name are removed when that is safe, or else named. (A
+        rename the server reports as failed but did, its answer lost, counts as
+        done, with a warning.)
     AuthError, ConfigError, ValueError
-        As for :func:`download`.
+        As for :func:`download`; ConfigError also for a ``staging_root`` that
+        :func:`plasmasds_utility._paths.staging_folder` refuses.
     PathError
-        If the local file cannot be read, or changes during the upload.
+        If the local file cannot be read or changes during the upload, its staged
+        file name would be longer than 255 bytes, or a configured root has a
+        ``..`` part.
     """
-    temporary = remote.parent / f".{remote.name}.{secrets.token_hex(4)}.part"
-    left = set()  # temporary files that may still be on the server
+    _paths.staging_folder(settings, remote.parent)  # checked before any request
+    staged = None  # the staged file of the last attempt
+    kept = False  # whether the staged file may be on the server
 
     def prepare(sftp):
-        for path in list(left):  # from an attempt that lost its connection
-            if _remove(sftp, path):
-                left.discard(path)
+        nonlocal staged, kept
         try:
             current = sftp.stat(str(remote))
             mode, existed = current.st_mode, True
@@ -624,46 +710,74 @@ def upload(
         except OSError as error:
             raise PathError(f"cannot read {source}: {error}") from error
         with file:
+            before = os.fstat(file.fileno())
+            size = before.st_size
+            staged = _paths.staged_path(settings, remote, size, before.st_mtime_ns)
+            if len(staged.name.encode()) > _NAME_MAX:
+                raise PathError(
+                    f"cannot upload {source}: the name of its staged file, "
+                    f"{staged.name}, is longer than {_NAME_MAX} bytes; use a "
+                    "shorter name"
+                )
             _make_dirs(sftp, remote.parent)
             if existed:  # before sending the data, so that a problem shows early
                 _make_dirs(sftp, archive_to.parent)
-            left.add(temporary)
+            _make_dirs(sftp, staged.parent)
+            _remove_stale(sftp, staged, remote.name)
+            kept = True
             try:
-                before = os.fstat(file.fileno())
-                attributes = sftp.putfo(
-                    _Source(file, source),
-                    str(temporary),
-                    file_size=before.st_size,
-                    callback=_config.progress("uploading", remote, before.st_size),
-                    confirm=True,
-                )
-                after = os.fstat(file.fileno())
-                if (before.st_size, before.st_mtime_ns) != (
-                    after.st_size,
-                    after.st_mtime_ns,
-                ):
-                    raise PathError(
-                        f"{source} changed during the upload; upload it again when "
-                        "it is complete"
+                _send(sftp, _Source(file, source), staged, size, remote)
+            except _ERRORS as error:
+                if _is_status(sftp, error) and _remove(sftp, staged):
+                    # Answered with an error status (a full disk, say): later
+                    # pipelined writes may have succeeded around a gap.
+                    _config.logger.info(
+                        "removed the staged file %s after a write error", staged
                     )
-                sftp.chmod(str(temporary), _MODE)
-            except BaseException:
-                if _remove(sftp, temporary):
-                    left.discard(temporary)
+                    kept = False
                 raise
+            after = os.fstat(file.fileno())
+            if (size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                if _remove(sftp, staged):
+                    kept = False
+                raise PathError(
+                    f"{source} changed during the upload; upload it again when "
+                    "it is complete"
+                )
+        try:
+            attributes = sftp.stat(str(staged))
+            if attributes.st_size != size:
+                raise ConnectionError(
+                    f"upload cut short: {attributes.st_size} of {size} bytes are in "
+                    f"the staged file {staged}"
+                )
+            sftp.chmod(str(staged), _MODE)
+        except FileNotFoundError as error:
+            # Its name is predictable: another upload's stale removal or a
+            # cleanup may have removed it. The next attempt sends it again.
+            raise ConnectionError(
+                f"the staged file {staged} was removed during the upload"
+            ) from error
         # The size, if it equals the size of the file being replaced.
-        same_size = (
-            before.st_size if existed and current.st_size == before.st_size else None
-        )
-        # The time of the upload: chmod and the rename do not change it.
-        return existed, same_size, attributes.st_mtime
+        same_size = size if existed and current.st_size == size else None
+        # The time the data was written: chmod and the rename do not change it.
+        mtime = attributes.st_mtime
+        if existed and None not in (mtime, current.st_mtime):
+            newer = current.st_mtime + _config.NEWER_BY + 1
+            if mtime < newer:
+                # Not newer than the file it replaces by the rule of
+                # get(update="if_newer") (resumed from an earlier call, say):
+                # users with that file would not update to it.
+                mtime = max(int(_now()), newer)
+                sftp.utime(str(staged), (mtime, mtime))
+        return existed, size, same_size, mtime
 
     reported = False  # whether a failure message already accounts for the files
 
     linking = False  # whether an archive name may have been made
 
     def finish(sftp):
-        nonlocal reported, linking
+        nonlocal reported, linking, kept
         reported = True
         step = "renaming it to"
         archived = False
@@ -674,21 +788,28 @@ def upload(
                 _hardlink(sftp, remote, archive_to)
                 archived = True
                 step = "replacing"
-                sftp.posix_rename(str(temporary), str(remote))
+                sftp.posix_rename(str(staged), str(remote))
             else:
-                sftp.rename(str(temporary), str(remote))
-            left.clear()
+                sftp.rename(str(staged), str(remote))
+            kept = False
             linking = False
         except _ERRORS as error:
-            # A rename either happened or did not; whether the temporary file is
-            # still there tells which, also when only the answer was lost.
-            present = _exists_or_unknown(sftp, temporary)
+            # A rename either happened or did not; whether the staged file is
+            # still there tells which, also when only the answer was lost. Its
+            # name is predictable, so another upload or a cleanup may have
+            # removed it: the file at remote must also be the staged file, by
+            # its size and modification time.
+            present = _exists_or_unknown(sftp, staged)
             renaming = archived or not existed
+            moved = None  # whether remote is the staged file, None if unknown
             if renaming and present is False:
+                moved = _is_version(sftp, remote, size, mtime)
+            if moved:
+                kept = False
                 _config.logger.warning(
                     "the server reported a failure renaming %s to %s (%s), but the "
                     "file is in place",
-                    temporary,
+                    staged,
                     remote,
                     error,
                 )
@@ -696,14 +817,26 @@ def upload(
                 cause = error
                 if not existed:
                     cause = f"{error}; did {remote} appear on the server meanwhile?"
-                if renaming and present is None:  # the connection failed
-                    stray = [temporary, archive_to] if archived else [temporary]
+                if renaming and present is True and type(error) is OSError:
+                    # A generic failure, as OpenSSH reports a rename across file
+                    # systems.
+                    cause = (
+                        f"{cause}; is staging_root on the same file system as {remote}?"
+                    )
+                if renaming and present is not True:
+                    # The connection failed, or the staged file is gone without
+                    # being at remote: an archive name may be the only copy.
+                    stray = [staged] if present is None else []
+                    if archived:
+                        stray.append(archive_to)
+                    gone = ", and the staged file is gone"
                     done = "replaced" if existed else "created"
                     outcome = f"it is not known whether {remote} was {done}"
                 else:
-                    # Nothing was renamed: remote is as it was, and the temporary
+                    # Nothing was renamed: remote is as it was, and the staged
                     # file and an archive name made here are spares.
-                    stray = [] if _remove(sftp, temporary) else [temporary]
+                    stray = [] if _remove(sftp, staged) else [staged]
+                    gone = ", and the staged file was removed"
                     if archived and not _remove(sftp, archive_to):
                         stray.append(archive_to)
                     outcome = (
@@ -726,17 +859,17 @@ def upload(
                             "before trying again"
                         )
                 raise TransferError(
-                    f"uploaded {source} to the temporary file {temporary}, but "
+                    f"uploaded {source} to the staged file {staged}, but "
                     f"{step} {remote} failed ({cause}); {outcome}"
                     + (
                         f"; left on the server: {', '.join(map(str, stray))}"
                         if stray
-                        else ", and the temporary file was removed"
+                        else gone
                     )
                 ) from error
 
     try:
-        existed, same_size, mtime = _run(
+        existed, size, same_size, mtime = _run(
             settings,
             remote,
             _denied_is_final(prepare, remote),
@@ -773,20 +906,17 @@ def upload(
             use_cache=False,
         )
     except TransferError as error:
-        if left and not reported:
-            raise type(error)(
-                f"{error}; the temporary file {temporary} may be left on the server"
-            ) from error
+        if kept and not reported:
+            raise type(error)(f"{error}{_staged_note(staged)}") from error
         raise
     except BaseException:  # interrupted, for example with Ctrl-C
-        stray = [*map(str, left), *([str(archive_to)] if linking else [])]
-        if stray:
+        if kept or linking:
             _config.logger.warning(
-                "the upload of %s to %s was interrupted; this may be left on the "
-                "server: %s",
+                "the upload of %s to %s was interrupted%s%s",
                 source,
                 remote,
-                ", ".join(stray),
+                _staged_note(staged) if kept else "",
+                f"; this may be left on the server: {archive_to}" if linking else "",
             )
         raise
     _config.logger.info(
@@ -796,6 +926,263 @@ def upload(
         f", archiving the old file as {archive_to}" if existed else "",
     )
     return mtime
+
+
+_STAGED_AGE = 3600  # seconds unchanged before a cleanup removes a staged file
+_now = time.time  # bound here: the tests replace the time module to skip sleeps
+
+
+def remove_staged(
+    settings, folder, *, dry_run=False, timeout=30, attempts=3, backoff=1.0
+):
+    """Remove the staged files that interrupted uploads left in a staging folder.
+
+    Looks below folder, with its subfolders, for regular files named as
+    :func:`upload` names staged files, ``.<name>.<size>-<mtime_ns>.part``, and
+    removes those not modified for at least an hour. SFTP has no locks, so a
+    younger one may be an upload in progress, also of another user. Links are
+    not followed, and nothing else is touched. A missing folder has none.
+
+    Parameters
+    ----------
+    settings : dict
+        The merged settings, as for :func:`download`.
+    folder : pathlib.PurePosixPath
+        A folder in the staging folder (see
+        :func:`plasmasds_utility._paths.staging_folder`).
+    dry_run : bool, default False
+        True only lists the staged files, also younger ones, and removes nothing.
+    timeout, attempts, backoff
+        As for :func:`download`.
+
+    Returns
+    -------
+    list of pathlib.PurePosixPath
+        The files removed (with ``dry_run``, found), sorted.
+
+    Raises
+    ------
+    AuthError, TransferError, ConfigError, ValueError
+        As for :func:`download`; a folder that cannot be listed is a TransferError.
+    """
+    removed = []  # kept across attempts: a retry no longer finds these
+
+    def clean(sftp):
+        found = _staged_files(sftp, folder)
+        if dry_run:
+            return sorted(path for path, _ in found)
+        oldest = _now() - _STAGED_AGE
+        for path, mtime in found:
+            if mtime is None or mtime > oldest:
+                _config.logger.info("not removing %s: changed within the hour", path)
+                continue
+            try:
+                sftp.remove(str(path))
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                if not _alive_sftp(sftp):
+                    raise
+                _config.logger.warning("cannot remove %s: %s", path, error)
+                continue
+            _config.logger.info("removed %s", path)
+            removed.append(path)
+        return sorted(removed)
+
+    return _run(
+        settings,
+        folder,
+        clean,
+        "clean up",
+        timeout=timeout,
+        attempts=attempts,
+        backoff=backoff,
+        use_cache=False,
+    )
+
+
+def _staged_files(sftp, folder):
+    """Return (path, mtime) of every staged file below folder on the server."""
+    found = []
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = sftp.listdir_attr(str(current))
+        except FileNotFoundError:
+            continue
+        except PermissionError as error:
+            raise TransferError(
+                f"access to {current} is denied on the private server"
+            ) from error
+        for entry in entries:
+            path = current / entry.filename
+            mode = entry.st_mode
+            if mode is not None and stat_module.S_ISDIR(mode):
+                pending.append(path)  # a listing describes links as links
+            elif (
+                (mode is None or stat_module.S_ISREG(mode))
+                and entry.filename.endswith(".part")
+                and _files._leftover_of(entry.filename) is not None
+            ):
+                found.append((path, entry.st_mtime))
+    return found
+
+
+def _alive_sftp(sftp):
+    """Return whether the SFTP channel and its connection are still open."""
+    channel = sftp.get_channel()
+    transport = channel.get_transport() if channel is not None else None
+    return (
+        channel is not None
+        and not channel.closed
+        and transport is not None
+        and transport.is_active()
+    )
+
+
+def _staged_note(staged):
+    """Return the note on a staged file an upload keeps on the server."""
+    return (
+        f"; the staged file {staged} may be kept on the server, and the next "
+        "upload of the same local file continues it"
+    )
+
+
+def _send(sftp, source, staged, size, remote):
+    """Write the local file to the staged file, continuing what is there.
+
+    A staged file is continued from its end only if it is not larger than the
+    local file and its last :data:`_TAIL` bytes equal the local bytes there;
+    otherwise it is removed and written anew. It is opened with ``r+``, which
+    writes at explicit offsets: in append mode OpenSSH ignores the offset, and
+    after a lost connection writes still queued on the server could repeat
+    data. Writes are pipelined, with at most :data:`_UNANSWERED` of them (one
+    tail) waiting for their answers; the last one waits for all, so a write the
+    server failed raises here. A failed write whose answer is never read, as the
+    connection drops or the upload is interrupted, thus lies in the tail the
+    next upload compares, and the gap it left is found.
+    """
+    offset = 0
+    try:
+        file = sftp.open(str(staged), "r+b")
+    except FileNotFoundError:
+        file = None
+    if file is not None:
+        try:
+            offset = file.stat().st_size
+            continues = offset is not None and _continues(
+                sftp, source, staged, offset, size
+            )
+        except BaseException:
+            file.close()
+            raise
+        if not continues:
+            file.close()
+            if _remove(sftp, staged):
+                _config.logger.info(
+                    "removed the staged file %s: it is not a start of %s",
+                    staged,
+                    source.path,
+                )
+            file = None
+    if file is None:
+        file, offset = sftp.open(str(staged), "wb"), 0
+    callback = _config.progress("uploading", remote, size, done=offset)
+    with file:
+        file.seek(offset)
+        source.seek(offset)
+        file.set_pipelined(True)
+        sent = offset
+        while sent < size:
+            data = source.read(min(_BLOCK, size - sent))
+            if not data:
+                break  # the local file shrank: the check after the upload says so
+            if sent + len(data) >= size:
+                # paramiko drops the answers to pipelined writes that it has not
+                # read by the next request; unpipelined, this write reads them all.
+                file.set_pipelined(False)
+            # Before the write, so that also while waiting for an answer, no
+            # more than a tail of writes is unanswered.
+            _read_answers(file, _UNANSWERED - 1)
+            file.write(data)
+            sent += len(data)
+            callback(sent, size)
+
+
+def _read_answers(file, pending):
+    """Read the answers to the oldest pipelined writes until pending are left.
+
+    paramiko reads them only past 100 unanswered writes, more than a tail. A
+    write the server failed raises here. Answers come in order, as OpenSSH
+    sends them, so reading the oldest one drops no other.
+    """
+    requests = file._reqs  # paramiko keeps no public record of them
+    while len(requests) > pending:
+        kind, _ = file.sftp._read_response(requests.popleft())
+        if kind != CMD_STATUS:
+            raise SFTPError("Expected status")
+
+
+def _continues(sftp, source, staged, offset, size):
+    """Return whether the staged file of offset bytes is a start of the local file.
+
+    Compares its last :data:`_TAIL` bytes (or all, if fewer) with the local file.
+    """
+    if offset > size:
+        return False
+    length = min(_TAIL, offset)
+    if not length:
+        return True
+    with sftp.open(str(staged), "rb") as file:
+        there = b"".join(file.readv([(offset - length, length)]))
+    source.seek(offset - length)
+    return there == source.read(length)
+
+
+def _remove_stale(sftp, staged, name):
+    """Remove the staged files of other versions of the local file for name."""
+    try:
+        entries = sftp.listdir_attr(str(staged.parent))
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if (
+            entry.filename != staged.name
+            and _files._leftover_of(entry.filename) == name
+            and entry.filename.endswith(".part")
+            and (entry.st_mode is None or stat_module.S_ISREG(entry.st_mode))
+        ):
+            path = staged.parent / entry.filename
+            if _remove(sftp, path):
+                _config.logger.info(
+                    "removed the staged file %s of another version of the file",
+                    path,
+                )
+
+
+def _is_status(sftp, error):
+    """Return whether error is an error status the server answered with.
+
+    A timeout or a lost connection is not: the staged file is then only
+    incomplete, and the next attempt continues it.
+    """
+    if isinstance(error, (paramiko.SSHException, EOFError, TimeoutError)):
+        return False
+    if isinstance(error, ConnectionError):
+        return False
+    return _alive_sftp(sftp)
+
+
+def _is_version(sftp, remote, size, mtime):
+    """Return whether remote has this size and mtime on the server, None if unknown."""
+    try:
+        attributes = sftp.stat(str(remote))
+    except FileNotFoundError:
+        return False
+    except _ERRORS:
+        return None
+    return (attributes.st_size, attributes.st_mtime) == (size, mtime)
 
 
 def _denied_is_final(action, remote):
@@ -862,13 +1249,19 @@ class _Source:
 
     def __init__(self, file, path):
         self._file = file
-        self._path = path
+        self.path = path
 
     def read(self, size=-1):
         try:
             return self._file.read(size)
         except OSError as error:
-            raise PathError(f"cannot read {self._path}: {error}") from error
+            raise PathError(f"cannot read {self.path}: {error}") from error
+
+    def seek(self, offset):
+        try:
+            self._file.seek(offset)
+        except OSError as error:
+            raise PathError(f"cannot read {self.path}: {error}") from error
 
 
 class _NoHardLinksError(OSError):
@@ -912,37 +1305,81 @@ def _server_file_error(remote, error):
     return None
 
 
-def _fetch(sftp, remote, target):
-    """Download one file over an open SFTP channel.
+def _open_remote(sftp, remote):
+    """Open a server file for reading; a missing or forbidden one is not retried."""
+    try:
+        return sftp.open(str(remote), "rb")
+    except OSError as error:
+        problem = _server_file_error(remote, error)
+        if problem is None:
+            raise
+        raise problem from error
+
+
+def _version(file, remote):
+    """Return (size, mtime) of an open server file, from the file itself.
+
+    Asked of the open file, not of its path, which a rename on the server could
+    point at another file meanwhile. SFTP gives the mtime in whole seconds; it
+    is None if the server gives none. A missing size raises TransferError.
+    """
+    attributes = file.stat()
+    if attributes.st_size is None:
+        raise TransferError(f"the server gives no size for {remote}")
+    if attributes.st_mtime is None:
+        return attributes.st_size, None
+    return attributes.st_size, int(attributes.st_mtime)
+
+
+def _fetch(sftp, remote, target, opened, if_missing=False):
+    """Download one file over an open SFTP channel, resuming a partial file.
+
+    The partial file (see :func:`_files.resuming`) is named after the server
+    file's size and mtime, read from the open file. Data is read from the end
+    of the partial file on, and the file is checked again at the end, so a file
+    changed on the server during the transfer is not moved into place: the next
+    attempt finds a new version and starts it afresh.
 
     A missing or forbidden server file raises TransferError and local file problems
-    raise PathError; neither is retried. Other OSErrors are transfer failures.
+    raise PathError; neither is retried. Other OSErrors are transfer failures, after
+    which the partial file is kept for the next attempt, unless the server file
+    changed during the transfer: then the partial file holds bytes of two
+    versions and is removed. The partial file written to (None for a download
+    that cannot resume, see :func:`_files.resuming`) is appended to opened.
+    With if_missing, an existing target is left as it is. Returns whether the
+    file was downloaded.
     """
-    try:
-        attributes = sftp.stat(str(remote))
-    except OSError as error:
-        if _server_file_error(remote, error) is None:
-            raise
-        raise _server_file_error(remote, error) from error
-    _files.make_parent(target)  # only once the server has the file
-    with _files.writing(target) as partial:
-        try:
-            received = sftp.getfo(
-                str(remote),
-                partial.file,
+    if if_missing and target.is_file():
+        return False
+    with _open_remote(sftp, remote) as file:
+        size, mtime = _version(file, remote)
+        _files.make_parent(target)  # only once the server has the file
+        with _files.resuming(target, size, mtime) as partial:
+            opened.append(partial.path)
+            received = partial.offset
+            callback = _config.progress("downloading", remote, size, done=received)
+            if received < size:
+                file.seek(received)
                 # paramiko's default, unbounded prefetch: a bound makes it stop
                 # prefetching for good once its requests are all answered, and the
                 # rest of the file is then read block by block while the requests
                 # still sent pile up unread (#33). Unbounded, a 1.1 GB download
                 # needed 65 MB of memory.
-                callback=_config.progress("downloading", remote, attributes.st_size),
-            )
-        except OSError as error:  # opening the file can fail after stat worked
-            if _server_file_error(remote, error) is None:
-                raise
-            raise _server_file_error(remote, error) from error
-        if received != attributes.st_size:
-            raise ConnectionError(
-                f"transfer cut short: received {received} of {attributes.st_size} bytes"
-            )
-        partial.mtime = attributes.st_mtime
+                file.prefetch(size)
+            while received < size:
+                data = file.read(min(_BLOCK, size - received))
+                if not data:
+                    break
+                partial.file.write(data)
+                received += len(data)
+                callback(received, size)
+            if _version(file, remote) != (size, mtime):
+                partial.discard()
+                raise ConnectionError(
+                    f"{remote} changed on the server during the transfer"
+                )
+            if received != size:
+                raise ConnectionError(
+                    f"transfer cut short: received {received} of {size} bytes"
+                )
+    return True

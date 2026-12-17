@@ -38,12 +38,22 @@ Decisions already made (do not re-open them without an owner):
   There is no overwrite flag, and the utility never deletes files on the server.
   Without server-side locks this holds for one upload of a key at a time; simultaneous uploads of the same key are documented as unsupported.
   (Decided 2026-10-11 on #16.)
+  The exceptions are the utility's own staged files in the staging folder: stale, oversized or mismatched ones, ones with a write error, ones of a local file that changed during the upload, ones of an upload whose rename or archive step the server refused, and, through `remove_partial_files(server=True)`, ones unchanged for an hour (decided 2026-12-17 on #22).
+  An archive name an upload made itself is also removed when the replacement then fails (#16).
 - `PLASMASDS_SERVER_ACCESS` limits which servers are contacted, not which local copies are used: `all` (default), `public` (only HTTPS; the default when `CI` is set, so a client's CI never contacts the SFTP server) or `local` (no server; set explicitly, for example in cluster jobs).
   Public data used for want of private data is announced as a fallback in every mode.
   (Decided 2026-10-13 on #34.)
 - Notices (the first-get notice, the public-fallback summary at exit, the progress of transfers of 50 MB or more: a start line and a status line every minute) go to stderr and the log; `PLASMASDS_QUIET` keeps them in the log only.
   Warnings and errors always go to stderr.
   (Decided 2026-10-13 on #35 and #40.)
+- Interrupted downloads resume: private downloads over SFTP first, then uploads and public downloads, each built in, with no rsync.
+  A download writes to a partial file next to its target, named after the server file's size and mtime (`.<name>.<size>-<mtime>.part`), and a partial file for another version is stale and removed.
+  A lock file next to the target (`.<name>.lock`) keeps two processes from writing it; a second process stops with a clear error, and the lock ends with the process.
+  The partial file is written at explicit offsets and never truncated or appended to, so two writers stay consistent where the lock does not hold (network file systems); the exception is a public download answered with a whole file (200), which removes the partial file and writes it anew.
+  `DataClient.remove_partial_files()` lists and removes leftover partial and lock files, skipping those of running downloads.
+  A public (HTTPS) download resumes with `Range: bytes=<partial size>-` and `If-Range` with the date in the partial file's name, one request per attempt under the lock; a 200 replaces the partial file, a 206 must match it in Content-Range and Last-Modified, and an answer without a size or a date, with a Content-Encoding, or with a Last-Modified before 1970 or less than a second before its Date does not resume.
+  An upload writes to a staged file in a staging folder on the server (`staging_root`, outside the served trees, on the same file system), at a path that mirrors its target and named after the local file's size and mtime (`.<name>.<size>-<mtime_ns>.part`); it is renamed into place after the #16 refusal and archive steps.
+  (Decided 2026-12-16 on #22.)
 - Failures are loud and specific: package-specific exception classes, messages that say where the failure happened, and a rotating log file.
 
 ### Commands
@@ -54,6 +64,7 @@ The environment is managed with [pixi](https://pixi.sh); its configuration lives
 - `pixi run -e py311 test`: the test suite on one Python version (`py311` to `py314`), as CI runs it.
 - `PLASMASDS_TEST_SSH_KEY=/path/to/key pixi run test -m private`: the tests that need SSH access to the private data server, with that key; they are deselected by default and skipped without the variable.
   They upload files with unique names to `plasmasds_utility/test/` in both server trees and remove them afterwards; anything they cannot remove is reported, for an admin to delete.
+  Uploads also create the matching folders below the staging folder (`.plasmasds_partial`), which stay.
 - Tests marked `network` download from the public data server and run by default.
   Offline, use `pixi run test -m "not private and not network"`: a `-m` on the command line replaces the default selection, so `-m "not network"` alone would select the private tests.
   They include running `examples/get_data.py` and executing `examples/get_data.ipynb` (with `nbclient`, in the test environment only); the notebook is committed without outputs, which a test checks.
@@ -144,7 +155,9 @@ The review checks correctness first, then these four properties.
   - SSH host keys are verified; unknown hosts are rejected, never auto-accepted.
   - No secrets in code, packaged defaults, logs, exception messages, test fixtures or PR text.
   - Every connection and transfer has a timeout; retries are bounded with backoff.
-  - Downloads go to a temporary file in the target directory and are moved into place atomically; a failed transfer leaves no partial file behind.
+  - Downloads go to a file in the target directory and are moved into place atomically when complete; the target never holds a partial file.
+    Downloads write a partial file named after the server file's size and mtime, which a failed or interrupted transfer keeps for the next attempt to resume; a download that cannot resume removes its temporary file on failure.
+    Uploads write a staged file in the staging folder on the server, outside the served trees, which a failed or interrupted upload keeps for the next one to resume; the target name on the server never holds a partial file either.
   - Resolved paths stay inside their configured base, locally and on the server; a crafted key or name cannot climb out with `..` or an absolute path.
   - Public downloads use HTTPS where the server offers it.
 
