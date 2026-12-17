@@ -851,10 +851,22 @@ class DataClient:
         file, never a partial one. Do not upload the same key from two places at
         once: one of two simultaneous replacements can be lost (#29).
 
+        The file is written to a staged file in the staging folder on the server
+        first (``<staging_root>/<tree>/<prefix>/<folders of key>/``, named
+        ``.<name>.<size>-<mtime_ns>.part`` after the local file), and renamed to
+        ``key`` when complete. An upload that fails or is interrupted keeps the
+        staged file, and the next upload of the same, unchanged local file
+        continues it, after comparing its last MiB with the local file. A staged
+        file that differs, is larger than the local file, belongs to another
+        version of it, or had a write error is removed.
+        :meth:`remove_partial_files` with ``server=True`` removes staged files
+        left behind.
+
         The uploaded file is readable by everyone on the server (mode 0644), which
         public data needs to be downloadable over HTTPS. Its modification time on
-        the server is the time of the upload; the local copy is given the same
-        time, so ``get(key, update="if_newer")`` does not download it again.
+        the server is the time its last data was written; the local copy is given
+        the same time, so ``get(key, update="if_newer")`` does not download it
+        again.
 
         Parameters
         ----------
@@ -877,13 +889,16 @@ class DataClient:
         ValueError
             If ``private`` is not True or False.
         PathError
-            If ``key`` or ``archive_to`` is invalid, they are the same key, or the
-            local copy is missing, cannot be read, or changes during the upload.
+            If ``key`` or ``archive_to`` is invalid, they are the same key, the
+            local copy is missing, cannot be read, or changes during the upload,
+            its staged file name would be longer than 255 bytes, or a configured
+            root has a ``..`` part.
         TransferError
             If something is at ``archive_to`` already, a folder is at ``key``, the
             server refuses a step, or the upload fails after the retries. The
             message says which step failed, whether the file on the server is
-            unchanged, and what may be left on the server.
+            unchanged, and what may be left on the server, such as a staged file
+            the next upload continues.
         AlreadyOnServerError
             If the file is on the server and ``archive_to`` is not given; nothing
             was replaced. A :class:`TransferError`, so a client uploading

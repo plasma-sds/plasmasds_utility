@@ -23,7 +23,9 @@ next attempt or call continues it (see :func:`download`).
 
 Uploads never replace a file on the server unless it is archived under another name
 first, and readers on the server always see either the complete old file or the
-complete new one.
+complete new one. An upload is written to a staged file in the staging folder first;
+a failed or interrupted one keeps it, and the next upload of the same local file
+continues it (see :func:`upload`).
 
 One SFTP transfer runs at a time per process; parallel calls take turns.
 """
