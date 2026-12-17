@@ -589,7 +589,7 @@ def test_full_partial_whose_last_byte_is_cut_still_installs_the_file(server, hom
 
 
 @pytest.mark.parametrize("mtime", [0, -60, -86400 * 365])
-def test_file_dated_at_or_before_1970_resumes(server, home, mtime):
+def test_file_dated_at_or_before_1970_downloads_after_a_cut(server, home, mtime):
     server.serve(file(mtime=mtime, cut=BLOCK), file(mtime=mtime))
     target = home / "file.bin"
     with pytest.raises(TransferError):
