@@ -296,6 +296,34 @@ def test_200_to_a_ranged_request_is_never_appended(server, home, offset):
     assert server.statuses() == [200]
 
 
+@pytest.mark.parametrize("cut", [None, BLOCK], ids=["whole", "cut"])
+@pytest.mark.parametrize("planted", [1, BLOCK - 1, BLOCK, BLOCK + 1, SIZE - 1, SIZE])
+def test_200_never_appends_to_a_partial_another_writer_creates(
+    server, home, monkeypatch, planted, cut
+):
+    # Another writer, not kept out by the lock, creates the partial file of the
+    # same version between its removal and its opening.
+    server.serve(file() if cut is None else file(cut=cut), file())
+    target = home / "file.bin"
+    open_partial = _files._open_partial
+
+    def plant_then_open(path, size):
+        if not path.exists():
+            path.write_bytes(DATA[:planted])
+        return open_partial(path, size)
+
+    monkeypatch.setattr(_files, "_open_partial", plant_then_open)
+    try:
+        _https.download(server.url, target, attempts=1)
+    except TransferError:
+        pass
+    assert not target.exists() or target.read_bytes() == DATA
+    assert_partials_are_prefixes(home, (DATA, MTIME))
+    monkeypatch.setattr(_files, "_open_partial", open_partial)
+    _https.download(server.url, target, attempts=1)
+    assert target.read_bytes() == DATA
+
+
 def test_server_ignoring_range_and_cutting_every_answer_never_mixes(server, home):
     cuts = [BLOCK + 5, 10, BLOCK * 2, 3]
     server.serve(*[file(ranges=False, cut=c) for c in cuts], file(ranges=False))

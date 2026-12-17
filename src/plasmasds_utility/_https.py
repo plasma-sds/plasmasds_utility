@@ -233,6 +233,13 @@ def _write_whole(url, target, response, opened):
     with writer as partial:
         if problem is None:
             opened.append(partial.path)
+            if partial.offset != 0:
+                # Another writer, which the lock did not keep out (a network
+                # file system), created it after it was removed.
+                raise ConnectionError(
+                    f"{partial.path} got {partial.offset} bytes from another writer "
+                    "while the whole file was asked for"
+                )
         else:
             opened.append(None)
             partial.mtime = mtime
