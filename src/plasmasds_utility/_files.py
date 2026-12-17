@@ -515,12 +515,90 @@ def _finish(partial, identity, target, size, mtime):
 def resuming(target, size, mtime):
     """Write target through a partial file that a failed attempt keeps.
 
-    Holds the lock of target (see :func:`locked`) for the whole block. The
-    partial file is named after the server version (see :func:`partial_path`);
-    partial files of target for other versions are removed, and so is one
-    larger than ``size`` or one this user may not write. The block gets the
-    partial file opened at its current end, measured on the open file, which
-    is where writing continues. Writes go to the disk unbuffered.
+    Holds the lock of target (see :func:`locked`) for the whole block, and
+    otherwise works as :func:`resuming_held`.
+
+    Parameters
+    ----------
+    target, size, mtime
+        As for :func:`resuming_held`.
+
+    Yields
+    ------
+    object
+        As :func:`resuming_held` does.
+
+    Raises
+    ------
+    FileInUseError
+        If another process or thread is writing target.
+    PathError
+        If the partial file cannot be created, written or moved into place.
+    """
+    with locked(target), resuming_held(target, size, mtime) as partial:
+        yield partial
+
+
+def _remove_partial_files(target, keep=None):
+    """Remove the partial files of target, except keep; raise PathError on failure.
+
+    With keep, the others are of another server version, which is logged.
+    """
+    try:
+        for path in partial_files(target):
+            if path != keep:
+                if keep is not None:
+                    logger.info("removing %s: the server file has changed", path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+    except OSError as error:
+        raise _local_error(target, error) from error
+
+
+@contextlib.contextmanager
+def writing_afresh(target):
+    """Remove the partial files of target, then write it with :func:`writing`.
+
+    For a download that cannot resume: partial files of target from earlier
+    downloads are stale, also the random-named ones a killed :func:`writing`
+    leaves. The caller holds the lock of target (see :func:`locked`).
+
+    Parameters
+    ----------
+    target : pathlib.Path
+        The file to write. Its directory must exist (see :func:`make_parent`).
+
+    Yields
+    ------
+    object
+        As :func:`writing` does.
+
+    Raises
+    ------
+    PathError
+        If a partial file cannot be removed, or as for :func:`writing`.
+    """
+    _remove_partial_files(target)
+    with writing(target) as written:
+        yield written
+
+
+def fits(target, size, mtime):
+    """Return whether the partial file name of target fits in a file name."""
+    return len(os.fsencode(partial_path(target, size, mtime).name)) <= _NAME_MAX
+
+
+@contextlib.contextmanager
+def resuming_held(target, size, mtime):
+    """Write target through a partial file that a failed attempt keeps.
+
+    The caller holds the lock of target (see :func:`locked`) for the whole
+    block. The partial file is named after the server version (see
+    :func:`partial_path`); partial files of target for other versions are
+    removed, and so is one larger than ``size`` or one this user may not
+    write. The block gets the partial file opened at its current end, measured
+    on the open file, which is where writing continues. Writes go to the disk
+    unbuffered.
 
     When the block ends normally, the partial file must have ``size`` bytes: it
     gets ``mtime`` and is moved over target with :func:`os.replace`. If the block
@@ -542,9 +620,9 @@ def resuming(target, size, mtime):
         The size of the server file, in bytes.
     mtime : int or None
         The modification time of the server file, in whole seconds. None
-        (unknown), or a partial file name longer than a file system allows,
-        writes target through :func:`writing` from the start, still under the
-        lock: then ``offset`` is 0 and ``path`` None.
+        (unknown), or a partial file name longer than a file system allows
+        (see :func:`fits`), writes target through :func:`writing_afresh`
+        from the start: then ``offset`` is 0 and ``path`` None.
 
     Yields
     ------
@@ -556,61 +634,43 @@ def resuming(target, size, mtime):
 
     Raises
     ------
-    FileInUseError
-        If another process or thread is writing target.
     PathError
         If the partial file cannot be created, written or moved into place.
     """
-    if mtime is None or len(os.fsencode(partial_path(target, size, mtime).name)) > (
-        _NAME_MAX
-    ):
-        with locked(target):
-            # Partial files of target from earlier downloads are stale here too,
-            # also the random-named ones a killed download of this kind leaves.
+    if mtime is None or not fits(target, size, mtime):
+        with writing_afresh(target) as written:
+            written.mtime = mtime
+            yield _Resume(written.file, 0, None)
+        return
+    partial = partial_path(target, size, mtime)
+    _remove_partial_files(target, keep=partial)
+    try:
+        fd, offset = _open_partial(partial, size)
+        opened = os.fstat(fd)
+    except OSError as error:
+        raise _local_error(target, error) from error
+    resume = None
+    try:
+        # Unbuffered: what arrived is on disk at once, also for a process
+        # killed without warning, and a full disk shows at that write.
+        with _opened(fd, target, buffering=0) as file:
             try:
-                for path in partial_files(target):
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(path)
+                file.seek(offset)
             except OSError as error:
                 raise _local_error(target, error) from error
-            with writing(target) as written:
-                written.mtime = mtime
-                yield _Resume(written.file, 0, None)
-        return
-    with locked(target):
-        partial = partial_path(target, size, mtime)
-        try:
-            for path in partial_files(target):
-                if path != partial:
-                    logger.info("removing %s: the server file has changed", path)
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(path)
-            fd, offset = _open_partial(partial, size)
-            opened = os.fstat(fd)
-        except OSError as error:
-            raise _local_error(target, error) from error
-        resume = None
-        try:
-            # Unbuffered: what arrived is on disk at once, also for a process
-            # killed without warning, and a full disk shows at that write.
-            with _opened(fd, target, buffering=0) as file:
-                try:
-                    file.seek(offset)
-                except OSError as error:
-                    raise _local_error(target, error) from error
-                resume = _Resume(_LocalFile(file, target), offset, partial)
-                yield resume
-                try:
-                    file.flush()
-                except OSError as error:
-                    raise _local_error(target, error) from error
-        except BaseException:
-            with contextlib.suppress(OSError):
-                discarded = resume is not None and resume.discarded
-                if discarded or os.stat(partial).st_size == 0:
-                    os.unlink(partial)
-            raise
-        _finish(partial, (opened.st_dev, opened.st_ino), target, size, mtime)
+            resume = _Resume(_LocalFile(file, target), offset, partial)
+            yield resume
+            try:
+                file.flush()
+            except OSError as error:
+                raise _local_error(target, error) from error
+    except BaseException:
+        with contextlib.suppress(OSError):
+            discarded = resume is not None and resume.discarded
+            if discarded or os.stat(partial).st_size == 0:
+                os.unlink(partial)
+        raise
+    _finish(partial, (opened.st_dev, opened.st_ino), target, size, mtime)
 
 
 def _leftover_of(name):
