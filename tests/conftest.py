@@ -17,10 +17,11 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import paramiko
 import pytest
+from _local_http import LocalHTTPServer
 from _sftp_server import StubSFTPServer
 
 from plasmasds_utility import _config, _sftp, client
@@ -96,7 +97,7 @@ def http_server(monkeypatch):
     """A local HTTP server on 127.0.0.1, scripted through FakeServer."""
     for variable in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         monkeypatch.delenv(variable, raising=False)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), _Handler)
     server.fake = FakeServer(server.server_address[1])
     # A short poll interval keeps shutdown() at teardown fast.
     thread = threading.Thread(
@@ -109,9 +110,24 @@ def http_server(monkeypatch):
 
 
 HUNG_TEST = 120  # seconds; the whole suite takes about 90
+HUNG_SUITE = 900  # seconds; CI stops a job after 20 minutes and keeps no log
+SLOW_TEST = 5  # seconds; a test this slow is named on the terminal at once
 
 
 _terminal = []  # a copy of the terminal's descriptor, which capturing leaves alone
+
+
+def _say(text):
+    if _terminal:
+        _terminal[0].write(text)
+        _terminal[0].flush()
+
+
+def _end_hung_suite():
+    _say(f"\nthe test suite ran past {HUNG_SUITE} s; stacks:\n")
+    if _terminal:
+        faulthandler.dump_traceback(file=_terminal[0])
+    os._exit(1)
 
 
 @pytest.hookimpl(trylast=True)
@@ -119,22 +135,30 @@ def pytest_configure(config):
     reporter = config.pluginmanager.getplugin("terminalreporter")
     if reporter is not None:
         _terminal.append(os.fdopen(os.dup(reporter._tw._file.fileno()), "w"))
+        watchdog = threading.Timer(HUNG_SUITE, _end_hung_suite)
+        watchdog.daemon = True
+        watchdog.start()
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Dump every thread's stack and exit if one test runs past HUNG_TEST.
 
-    Covers its fixtures' setup and teardown too. A CI job that hits its time
-    limit keeps no log, so a hang would otherwise leave nothing to go on.
+    Covers its fixtures' setup and teardown too, and names a test slower than
+    SLOW_TEST at once. A CI job that hits its time limit keeps no log, so a
+    hang would otherwise leave nothing to go on.
     """
     if not _terminal:
         return (yield)
     faulthandler.dump_traceback_later(HUNG_TEST, exit=True, file=_terminal[0])
+    start = time.monotonic()
     try:
         return (yield)
     finally:
         faulthandler.cancel_dump_traceback_later()
+        took = time.monotonic() - start
+        if took > SLOW_TEST:
+            _say(f"\nslow test: {item.nodeid} took {took:.1f} s\n")
 
 
 ENV_VARIABLES = (
