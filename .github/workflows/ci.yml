@@ -34,5 +34,6 @@ jobs:
           environments: ${{ matrix.python }}
           locked: true
       # Below the job limit: a step that times out keeps its log, a job does not.
-      - run: pixi run -e ${{ matrix.python }} test -v --durations=20
+      # tests/conftest.py also ends a hung test or suite with stack dumps.
+      - run: pixi run -e ${{ matrix.python }} test --durations=20
         timeout-minutes: 12
