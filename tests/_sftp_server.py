@@ -10,7 +10,8 @@ function before each read.
 
 Uploads are supported like OpenSSH's server does them: writing files (opened with
 the client's flags, so ``r+`` neither creates nor truncates), creating directories,
-changing modes, ``rename`` (which refuses an existing target),
+changing modes and times (``chmod``, ``utime``), ``rename`` (which refuses an
+existing target),
 ``posix-rename@openssh.com`` (which replaces it), ``hardlink@openssh.com`` and removing
 files. Each of these counts in ``operations``, can be refused with an SFTP status
 through ``refused``, or can drop the connection once through ``drop``. The writes to
@@ -211,6 +212,11 @@ class _SFTP(SFTPServerInterface):
         return self._do("mkdir", os.mkdir, path)
 
     def chattr(self, path, attr):
+        if attr.st_mtime is not None:  # a utime request
+            times = (attr.st_atime, attr.st_mtime)
+            status = self._do("utime", lambda local: os.utime(local, times), path)
+            if status != paramiko.SFTP_OK or attr.st_mode is None:
+                return status
         # The mode is recorded, because Windows can only make a file read-only.
         self.stub.modes[path] = attr.st_mode
         return self._do("chmod", lambda local: os.chmod(local, attr.st_mode), path)
