@@ -61,7 +61,10 @@ def _content_length(headers, url):
     if value is None:
         return None
     try:
-        return int(value)
+        length = int(value)
+        if length < 0:  # http.client reads such a body to the end, too
+            raise ValueError(value)
+        return length
     except ValueError:
         logger.warning(
             "%s sent a malformed Content-Length (%r); the size is not checked",
