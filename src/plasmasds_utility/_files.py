@@ -506,8 +506,9 @@ def resuming(target, size, mtime):
     Holds the lock of target (see :func:`locked`) for the whole block. The
     partial file is named after the server version (see :func:`partial_path`);
     partial files of target for other versions are removed, and so is one
-    larger than ``size``. The block gets the partial file opened at its
-    current end, which is where writing continues.
+    larger than ``size`` or one this user may not write. The block gets the
+    partial file opened at its current end, measured on the open file, which
+    is where writing continues. Writes go to the disk unbuffered.
 
     When the block ends normally, the partial file must have ``size`` bytes: it
     gets ``mtime`` and is moved over target with :func:`os.replace`. If the block
