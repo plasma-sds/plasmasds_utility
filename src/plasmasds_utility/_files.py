@@ -77,12 +77,16 @@ def _acquire(path, target):
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     for _ in range(_LOCK_TRIES):
         try:
+            fd = os.open(path, flags, 0o666)
+        except PermissionError as error:
+            # Left by another user in a shared folder, say: a lock needs no
+            # write access to its file.
             try:
-                fd = os.open(path, flags, 0o666)
-            except PermissionError:
-                # Left by another user in a shared folder, say: a lock needs
-                # no write access to its file.
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            except OSError:
+                raise PathError(
+                    f"cannot create the lock file {path}: {error}"
+                ) from error
         except OSError as error:
             raise PathError(f"cannot create the lock file {path}: {error}") from error
         try:

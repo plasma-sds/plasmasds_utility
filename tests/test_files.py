@@ -482,7 +482,14 @@ def test_read_only_leftovers_of_another_user_do_not_block_resuming(home):
 
 @pytest.mark.parametrize(
     "name, mtime",
-    [("a.bin", None), ("n" * 240, 1519422481)],
+    [
+        ("a.bin", None),
+        pytest.param(
+            "n" * 240,
+            1519422481,
+            marks=pytest.mark.skipif(os.name == "nt", reason="Windows path limit"),
+        ),
+    ],
     ids=["unknown_mtime", "long_name"],
 )
 def test_download_that_cannot_resume_writes_atomically(home, name, mtime):
