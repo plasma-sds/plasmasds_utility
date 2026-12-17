@@ -1106,8 +1106,10 @@ def _send(sftp, source, staged, size, remote):
                 # paramiko drops the answers to pipelined writes that it has not
                 # read by the next request; unpipelined, this write reads them all.
                 file.set_pipelined(False)
+            # Before the write, so that also while waiting for an answer, no
+            # more than a tail of writes is unanswered.
+            _read_answers(file, _UNANSWERED - 1)
             file.write(data)
-            _read_answers(file, _UNANSWERED)
             sent += len(data)
             callback(sent, size)
 

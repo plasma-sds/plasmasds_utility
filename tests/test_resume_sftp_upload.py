@@ -352,3 +352,45 @@ def test_replacement_is_newer_than_the_file_it_replaces(
     assert key.read_bytes() == data
     assert key.stat().st_mtime > key_mtime
     assert mtime == int(key.stat().st_mtime)
+
+
+@pytest.mark.parametrize(
+    "writes", [TAIL_BLOCKS + 10, TAIL_BLOCKS + 11, TAIL_BLOCKS + 12]
+)
+def test_interrupt_while_waiting_for_a_write_answer_never_completes_a_gap(
+    server, tmp_path, monkeypatch, writes
+):
+    # Write 11 (block 10) fails; Ctrl-C comes while the upload waits for an
+    # answer, after the given number of writes, when the server may have done
+    # all of them.
+    stub, local = server
+    source = tmp_path / "x.h5"
+    source.write_bytes(os.urandom(200 * BLOCK).replace(b"\0", b"\1"))
+    staged = staged_of(source)
+    stub.write_fail[str(staged)] = 10 * BLOCK
+    count = {"writes": 0, "armed": True}
+    real_write = paramiko.SFTPFile._write
+    real_read = paramiko.SFTPClient._read_response
+
+    def write(file, data):
+        count["writes"] += 1
+        return real_write(file, data)
+
+    def read_response(sftp, waitfor=None):
+        if count["armed"] and count["writes"] >= writes:
+            count["armed"] = False
+            raise KeyboardInterrupt
+        return real_read(sftp, waitfor)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(paramiko.SFTPFile, "_write", write)
+        patch.setattr(paramiko.SFTPClient, "_read_response", read_response)
+        with pytest.raises((KeyboardInterrupt, TransferError)):
+            upload(source, attempts=1)
+    stub.write_fail.clear()
+    try:
+        upload(source)
+    except TransferError:
+        assert not local(REMOTE).exists()
+        return
+    assert local(REMOTE).read_bytes() == source.read_bytes()
