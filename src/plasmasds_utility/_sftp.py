@@ -818,6 +818,12 @@ def upload(
                 cause = error
                 if not existed:
                     cause = f"{error}; did {remote} appear on the server meanwhile?"
+                if renaming and present is True and type(error) is OSError:
+                    # A generic failure, as OpenSSH reports a rename across file
+                    # systems.
+                    cause = (
+                        f"{cause}; is staging_root on the same file system as {remote}?"
+                    )
                 if renaming and present is not True:
                     # The connection failed, or the staged file is gone without
                     # being at remote: an archive name may be the only copy.

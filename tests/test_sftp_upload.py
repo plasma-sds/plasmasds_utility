@@ -336,6 +336,7 @@ def test_failed_replace_removes_the_archive_name(existing, source, sleeps):
     with pytest.raises(TransferError, match="but replacing .* failed") as error:
         upload(source, archive_to=ARCHIVE)
     assert "staged file was removed" in str(error.value)
+    assert "same file system" in str(error.value)  # OpenSSH's answer to EXDEV
     assert local(REMOTE).read_bytes() == b"old data"
     assert not local(ARCHIVE).exists()
     assert leftovers(existing) == []
@@ -345,8 +346,9 @@ def test_failed_replace_removes_the_archive_name(existing, source, sleeps):
 def test_file_appearing_during_the_upload_is_not_replaced(server, source, sleeps):
     stub, local = server
     stub.refused["rename"] = paramiko.SFTP_FAILURE  # as OpenSSH answers then
-    with pytest.raises(TransferError, match="appear on the server meanwhile"):
+    with pytest.raises(TransferError, match="appear on the server meanwhile") as e:
         upload(source)
+    assert "same file system" in str(e.value)  # the same answer as for EXDEV
     assert leftovers(server) == []
     assert stub.operations["rename"] == 1
 
