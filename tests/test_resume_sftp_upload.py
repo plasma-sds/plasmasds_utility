@@ -15,7 +15,14 @@ from pathlib import PurePosixPath
 import paramiko
 import pytest
 
-from plasmasds_utility import PathError, TransferError, _config, _paths, _sftp
+from plasmasds_utility import (
+    PathError,
+    TransferError,
+    _config,
+    _paths,
+    _sftp,
+    client,
+)
 
 BLOCK = _sftp._BLOCK
 SIZE = 3 * BLOCK + 17
@@ -350,8 +357,12 @@ def test_replacement_is_newer_than_the_file_it_replaces(
     os.utime(key, (key_mtime, key_mtime))
     mtime = upload(source, archive_to=ARCHIVE)
     assert key.read_bytes() == data
-    assert key.stat().st_mtime > key_mtime
     assert mtime == int(key.stat().st_mtime)
+    # A user's copy of the old file: get(update="if_newer") must fetch the new one.
+    copy = source.parent / "copy_of_old"
+    copy.write_bytes(b"old data")
+    os.utime(copy, (key_mtime, key_mtime))
+    assert client._newer(copy, len(data), mtime)
 
 
 @pytest.mark.parametrize(

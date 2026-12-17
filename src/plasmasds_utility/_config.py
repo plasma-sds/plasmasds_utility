@@ -47,6 +47,10 @@ _APP = "plasmasds"
 _WINDOWS = os.name == "nt"
 CONFIG_FILE = "config.json"
 LOG_FILE = "plasmasds.log"
+# Seconds by which a server time must exceed a local time to count as newer:
+# FAT and exFAT store times in 2-second steps, which would otherwise make some
+# files look newer on every check.
+NEWER_BY = 2
 
 logger = logging.getLogger("plasmasds_utility")
 

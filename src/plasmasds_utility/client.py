@@ -124,10 +124,7 @@ def _explain_update():
     _config.notice(text)
 
 
-# Seconds by which the server time must exceed the local time to count as newer:
-# FAT and exFAT store times in 2-second steps, which would otherwise make some
-# files look newer on every check.
-_TOLERANCE = 2
+_TOLERANCE = _config.NEWER_BY  # see there
 
 
 def _newer(path, size, mtime):
