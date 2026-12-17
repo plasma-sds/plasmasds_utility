@@ -51,6 +51,7 @@ Decisions already made (do not re-open them without an owner):
   A lock file next to the target (`.<name>.lock`) keeps two processes from writing it; a second process stops with a clear error, and the lock ends with the process.
   The partial file is written at explicit offsets and never truncated, so two writers stay consistent where the lock does not hold (network file systems).
   `DataClient.remove_partial_files()` lists and removes leftover partial and lock files, skipping those of running downloads.
+  A public (HTTPS) download resumes with `Range: bytes=<partial size>-` and `If-Range` with the date in the partial file's name, one request per attempt under the lock; a 200 replaces the partial file, a 206 must match it in Content-Range and Last-Modified, and an answer without a size, with a Content-Encoding or with a Last-Modified less than a second before its Date does not resume.
   An upload writes to a staged file in a staging folder on the server (`staging_root`, outside the served trees, on the same file system), at a path that mirrors its target and named after the local file's size and mtime (`.<name>.<size>-<mtime_ns>.part`); it is renamed into place after the #16 refusal and archive steps.
   (Decided 2026-12-16 on #22.)
 - Failures are loud and specific: package-specific exception classes, messages that say where the failure happened, and a rotating log file.
@@ -155,8 +156,7 @@ The review checks correctness first, then these four properties.
   - No secrets in code, packaged defaults, logs, exception messages, test fixtures or PR text.
   - Every connection and transfer has a timeout; retries are bounded with backoff.
   - Downloads go to a file in the target directory and are moved into place atomically when complete; the target never holds a partial file.
-    Private (SFTP) downloads write a partial file named after the server file's size and mtime, which a failed or interrupted transfer keeps for the next attempt to resume.
-    Public (HTTPS) downloads remove their temporary file on failure until #55.
+    Downloads write a partial file named after the server file's size and mtime, which a failed or interrupted transfer keeps for the next attempt to resume; a download that cannot resume removes its temporary file on failure.
     Uploads write a staged file in the staging folder on the server, outside the served trees, which a failed or interrupted upload keeps for the next one to resume; the target name on the server never holds a partial file either.
   - Resolved paths stay inside their configured base, locally and on the server; a crafted key or name cannot climb out with `..` or an absolute path.
   - Public downloads use HTTPS where the server offers it.
