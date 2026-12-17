@@ -12,6 +12,7 @@ The ``http_server`` fixture is a local web server whose answers each test script
 import collections
 import faulthandler
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -110,16 +111,30 @@ def http_server(monkeypatch):
 HUNG_TEST = 120  # seconds; the whole suite takes about 90
 
 
-@pytest.fixture(autouse=True)
-def end_a_hung_test():
+_terminal = []  # a copy of the terminal's descriptor, which capturing leaves alone
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    reporter = config.pluginmanager.getplugin("terminalreporter")
+    if reporter is not None:
+        _terminal.append(os.fdopen(os.dup(reporter._tw._file.fileno()), "w"))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
     """Dump every thread's stack and exit if one test runs past HUNG_TEST.
 
-    A CI job that hits its time limit keeps no log, so a hang would otherwise
-    leave nothing to go on.
+    Covers its fixtures' setup and teardown too. A CI job that hits its time
+    limit keeps no log, so a hang would otherwise leave nothing to go on.
     """
-    faulthandler.dump_traceback_later(HUNG_TEST, exit=True)
-    yield
-    faulthandler.cancel_dump_traceback_later()
+    if not _terminal:
+        return (yield)
+    faulthandler.dump_traceback_later(HUNG_TEST, exit=True, file=_terminal[0])
+    try:
+        return (yield)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 ENV_VARIABLES = (
