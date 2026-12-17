@@ -406,6 +406,25 @@ def _open_at(path):
     return os.open(path, flags, 0o666)
 
 
+def _open_partial(path, size):
+    """Open the partial file path of a size-byte file; return (fd, offset).
+
+    The offset is the size of the file opened, measured on the open file. A
+    size measured on the path could be that of a file another writer moved
+    into place meanwhile, and writing at it into a new, empty file would leave
+    zeros before the data. A file larger than size is removed.
+    """
+    for _ in range(_LOCK_TRIES):
+        fd = _open_at(path)
+        offset = os.fstat(fd).st_size
+        if offset <= size:
+            return fd, offset
+        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    raise OSError(f"{path} keeps growing past {size} bytes")
+
+
 def _is_complete(target, size, mtime):
     """Return whether target has this size and modification time."""
     try:
@@ -502,14 +521,7 @@ def resuming(target, size, mtime):
                     logger.info("removing %s: the server file has changed", path)
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(path)
-            try:
-                offset = os.stat(partial).st_size
-            except FileNotFoundError:
-                offset = 0
-            if offset > size:
-                os.unlink(partial)
-                offset = 0
-            fd = _open_at(partial)
+            fd, offset = _open_partial(partial, size)
             opened = os.fstat(fd)
         except OSError as error:
             raise _local_error(target, error) from error
