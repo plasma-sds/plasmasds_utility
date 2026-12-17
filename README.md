@@ -240,6 +240,7 @@ A replacement whose data was written before the modification time of the file it
 
 An upload that fails is tried again up to three times, and each attempt continues where the last one stopped.
 If it still fails, or is interrupted, the staged file is kept on the server, and the error message names it.
+A staged file is removed instead when the server refuses the archive or the rename step, or when the local file changes during the upload; the next upload then sends the whole file again.
 The next upload of the same local file continues it, as long as the local file keeps its size and modification time.
 Before continuing, the utility reads back the last MiB of the staged file and compares it with the local file; a staged file that differs, or is larger than the local file, is removed and the upload starts again from the beginning.
 A staged file of an earlier version of the local file is removed by the next upload of that key.

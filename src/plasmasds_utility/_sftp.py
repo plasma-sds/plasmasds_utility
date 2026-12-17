@@ -635,8 +635,11 @@ def upload(
     differs, or is larger than the local file, is removed and the upload starts
     over. A staged file of another version of the local file is removed, and so
     is one the server reported a write error for (a full disk, say), because it
-    may have a gap. Nothing else on the server is removed, except an archive
-    name this upload made, when the replacement then fails.
+    may have a gap. The staged file is also removed when the local file changes
+    during the upload, and when the server refuses the archive or the rename
+    step; the next upload then starts over. Nothing else on the server is
+    removed, except an archive name this upload made, when the replacement then
+    fails.
 
     Without ``archive_to``, an existing ``remote`` is refused, also one that appears
     during the upload. With ``archive_to``, an existing ``remote`` is first given

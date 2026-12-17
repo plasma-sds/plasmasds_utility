@@ -38,7 +38,8 @@ Decisions already made (do not re-open them without an owner):
   There is no overwrite flag, and the utility never deletes files on the server.
   Without server-side locks this holds for one upload of a key at a time; simultaneous uploads of the same key are documented as unsupported.
   (Decided 2026-10-11 on #16.)
-  The one exception is the utility's own staged files in the staging folder: stale, oversized or mismatched ones, ones with a write error, and, through `remove_partial_files(server=True)`, ones unchanged for an hour (decided 2026-12-17 on #22).
+  The exceptions are the utility's own staged files in the staging folder: stale, oversized or mismatched ones, ones with a write error, ones of a local file that changed during the upload, ones of an upload whose rename or archive step the server refused, and, through `remove_partial_files(server=True)`, ones unchanged for an hour (decided 2026-12-17 on #22).
+  An archive name an upload made itself is also removed when the replacement then fails (#16).
 - `PLASMASDS_SERVER_ACCESS` limits which servers are contacted, not which local copies are used: `all` (default), `public` (only HTTPS; the default when `CI` is set, so a client's CI never contacts the SFTP server) or `local` (no server; set explicitly, for example in cluster jobs).
   Public data used for want of private data is announced as a fallback in every mode.
   (Decided 2026-10-13 on #34.)
