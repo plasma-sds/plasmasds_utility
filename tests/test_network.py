@@ -11,6 +11,7 @@ access on every push (#6). Offline, run
 
 import os
 import time
+import urllib.request
 import uuid
 from pathlib import PurePosixPath
 
@@ -207,6 +208,34 @@ def test_public_connection_test_file(home):
     url = _paths.public_url(_config.settings(), *client._CONNECTION_TEST)
     target = _https.download(url, home / "connection_test.txt")
     assert target.read_bytes() == client._CONNECTION_TEXT
+
+
+@pytest.mark.network
+def test_public_download_resumes_from_a_partial_file(home, monkeypatch):
+    url = _paths.public_url(_config.settings(), *client._CONNECTION_TEST)
+    size, mtime = _https.head(url)
+    with urllib.request.urlopen(url, timeout=30) as response:
+        body = response.read()
+    assert len(body) == size
+    target = home / "connection_test.txt"
+    statuses = []
+    real = urllib.request.urlopen
+
+    def spy(*args, **kwargs):
+        response = real(*args, **kwargs)
+        statuses.append(response.status)
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", spy)
+    for offset in (1, size // 2, size - 1, size):
+        _files.partial_path(target, size, int(mtime)).write_bytes(body[:offset])
+        statuses.clear()
+        _https.download(url, target)
+        assert statuses == [206]  # the rest, not the whole file again
+        assert target.read_bytes() == body
+        assert target.stat().st_mtime == mtime
+        assert _files.partial_files(target) == []
+        target.unlink()
 
 
 @pytest.mark.private
