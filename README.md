@@ -141,6 +141,7 @@ If it still fails, or is interrupted (Ctrl-C, or a job stopped at its time limit
 The next `get` of that file continues it.
 If the server file has changed since, the partial file is removed and the download starts again from the beginning.
 For a private download, the same happens when it changes during a transfer that runs to the end.
+A public download cannot see a server file overwritten in place during one answer; a file replaced by a new file under its name is sent whole in one version.
 A transfer cut short after such a change keeps a partial file that mixes both versions; it is continued only if the server gets the old version back with the same size and modification time.
 A change that keeps both the size and the modification time to the second cannot be told apart, so the partial file of the old version is then continued.
 Files whose name is too long for the partial file name (longer than 224 to 236 bytes, depending on the size of the file), and files on a server that gives no modification time, are downloaded from the beginning each time.
