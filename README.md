@@ -155,6 +155,7 @@ data.remove_partial_files(server=True)  # also staged uploads on the server
 ```
 
 It looks everywhere below the client directory, also in linked folders as `check_updates()` does, skips the files of downloads still running, and touches nothing but partial and lock files.
+With `server=True` it also removes staged files of uploads on the server (see [Uploading data](https://github.com/plasma-sds/plasmasds_utility#uploading-data)).
 A lock file is always empty, so a file with content under that name is left alone.
 
 While a private file is downloaded, a lock file `.<name>.lock` next to it keeps other processes from downloading the same file.

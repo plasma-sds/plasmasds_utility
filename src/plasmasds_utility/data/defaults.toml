@@ -33,8 +33,9 @@ public_root = "public_html"
 # continued. The path below it mirrors the target path:
 #   <staging_root>/<private_root>/<prefix>/<folders of key>/.<name>.<size>-<mtime_ns>.part
 #   e.g. .plasmasds_partial/private_html/renate-od/a/.x.h5.<size>-<mtime_ns>.part
+#   = /home/data/.plasmasds_partial/private_html/renate-od/a/...
 # Never served over HTTP. Must be on the same file system as private_root and
-# public_root, because the move is a rename.
+# public_root, because the move is a rename (confirmed for deep on 2026-12-16).
 staging_root = ".plasmasds_partial"
 
 # HTTPS only, for downloads of public data; no SSH key needed:
