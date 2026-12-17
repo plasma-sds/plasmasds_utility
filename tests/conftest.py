@@ -110,7 +110,7 @@ def http_server(monkeypatch):
 
 
 HUNG_TEST = 120  # seconds; the whole suite takes about 90
-HUNG_SUITE = 900  # seconds; CI stops a job after 20 minutes and keeps no log
+HUNG_SUITE = 600  # seconds; before the 12-minute CI step limit, which may not hold
 SLOW_TEST = 5  # seconds; a test this slow is named on the terminal at once
 
 
