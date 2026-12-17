@@ -90,6 +90,37 @@ def test_server_refuses_and_drops_on_request(raw, sftp_server):
     assert (root / "a").exists()
 
 
+def test_server_opens_r_plus_without_creating_or_truncating(raw):
+    sftp, root = raw
+    with pytest.raises(FileNotFoundError):
+        sftp.open("missing", "r+b")
+    sftp.putfo(io.BytesIO(b"abcdef"), "a")
+    with sftp.open("a", "r+b") as file:
+        file.seek(2)
+        file.write(b"XY")
+    assert (root / "a").read_bytes() == b"abXYef"
+
+
+def test_server_records_writes_and_fails_or_cuts_them_on_request(raw, sftp_server):
+    sftp, root = raw
+    sftp_server.write_fail["a"] = 3
+    with sftp.open("a", "wb") as file:
+        file.write(b"abc")
+        with pytest.raises(OSError):
+            file.write(b"def")  # unpipelined: the status is read at once
+        file.seek(6)
+        file.write(b"ghi")
+    assert sftp_server.writes["a"] == [(0, 3), (6, 3)]
+    assert (root / "a").read_bytes() == b"abc\0\0\0ghi"  # a gap
+    sftp_server.write_cut["b"] = 4
+    with pytest.raises((OSError, EOFError, paramiko.SSHException)):
+        with sftp.open("b", "wb") as file:
+            file.write(b"abc")
+            file.write(b"def")
+    assert (root / "b").read_bytes() == b"abcd"
+    assert sftp_server.write_cut == {}
+
+
 # Uploads.
 
 REMOTE = PurePosixPath("private_html/renate-od/a/x.h5")

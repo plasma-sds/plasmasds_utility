@@ -8,11 +8,16 @@ report a larger size than a file has (which makes a download look truncated), to
 drop the connection once a file has been read up to a given byte, or to call a
 function before each read.
 
-Uploads are supported like OpenSSH's server does them: writing files, creating
-directories, changing modes, ``rename`` (which refuses an existing target),
+Uploads are supported like OpenSSH's server does them: writing files (opened with
+the client's flags, so ``r+`` neither creates nor truncates), creating directories,
+changing modes, ``rename`` (which refuses an existing target),
 ``posix-rename@openssh.com`` (which replaces it), ``hardlink@openssh.com`` and removing
 files. Each of these counts in ``operations``, can be refused with an SFTP status
-through ``refused``, or can drop the connection once through ``drop``.
+through ``refused``, or can drop the connection once through ``drop``. The writes to
+each file are recorded by offset; a write can drop the connection once a file is
+written up to a given byte (``write_cut``), fail once with an error status while
+later writes succeed (``write_fail``, leaving a gap as a full disk can), or call a
+function first (``on_write``).
 """
 
 import collections
@@ -67,6 +72,29 @@ class _Handle(SFTPHandle):
         if isinstance(data, bytes) and data:
             self.stub.reads[self.remote].append((offset, len(data)))
         return data
+
+    def write(self, offset, data):
+        if self.stub.on_write is not None:
+            self.stub.on_write(self.remote, offset)
+        if getattr(self, "cut_off", False):  # requests already queued at the cut
+            return paramiko.SFTP_FAILURE
+        failing = self.stub.write_fail.get(self.remote)
+        if failing is not None and offset <= failing < offset + len(data):
+            del self.stub.write_fail[self.remote]
+            return paramiko.SFTP_FAILURE  # nothing written; later writes go on
+        cut = self.stub.write_cut.get(self.remote)
+        if cut is not None and offset + len(data) > cut:
+            del self.stub.write_cut[self.remote]
+            if cut > offset:
+                super().write(offset, data[: cut - offset])
+                self.stub.writes[self.remote].append((offset, cut - offset))
+            self.cut_off = True
+            self.stub.drop_connections()
+            return paramiko.SFTP_FAILURE
+        status = super().write(offset, data)
+        if status == paramiko.SFTP_OK:
+            self.stub.writes[self.remote].append((offset, len(data)))
+        return status
 
 
 class _Server(SFTPServer):
@@ -163,17 +191,19 @@ class _SFTP(SFTPServerInterface):
             if status is not None:
                 return status
         try:
-            # Closed by the handle.
-            file = open(self._local(path), "wb" if writing else "rb")  # noqa: SIM115
+            # As OpenSSH: the client's flags, so r+ neither creates nor truncates.
+            fd = os.open(self._local(path), flags | getattr(os, "O_BINARY", 0), 0o666)
         except OSError as error:
             return SFTPServer.convert_errno(error.errno)
+        mode = "r+b" if flags & os.O_RDWR else "wb" if writing else "rb"
+        file = os.fdopen(fd, mode)  # closed by the handle
         handle = _Handle(flags)
         handle.filename = self._local(path)
         handle.stub = self.stub
         handle.remote = path
         if writing:
             handle.writefile = file
-        else:
+        if not flags & os.O_WRONLY:
             handle.readfile = file
         return handle
 
@@ -220,6 +250,10 @@ class StubSFTPServer:
         self.reads = collections.defaultdict(list)  # path -> [(offset, length)]
         self.cut = {}  # path -> byte after which reading it drops the connection, once
         self.on_read = None  # called with (path, offset) before each read
+        self.writes = collections.defaultdict(list)  # path -> [(offset, length)]
+        self.write_cut = {}  # path -> byte at which writing drops the connection, once
+        self.write_fail = {}  # path -> byte whose write fails with a status, once
+        self.on_write = None  # called with (path, offset) before each write
         self.listings = collections.Counter()  # directory listings per path
         self.extra_size = {}
         self.operations = collections.Counter()  # upload operations by name
