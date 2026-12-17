@@ -373,6 +373,12 @@ def test_windows_check_switches_colours_on_in_a_console():
         console.close()
 
 
+@pytest.mark.parametrize("done", [1, 32768, MB - 1])
+def test_start_line_never_says_resuming_from_0_mb(clock, capsys, done):
+    _config.progress("downloading", "big.h5", 200 * MB, done=done)
+    assert "0 MB" not in capsys.readouterr().err.replace("200 MB", "")
+
+
 def test_resumed_progress_counts_the_bytes_already_there(clock, capsys, caplog):
     caplog.set_level(logging.INFO, logger="plasmasds_utility")
     report = _config.progress("downloading", "big.h5", 200 * MB, done=100 * MB)

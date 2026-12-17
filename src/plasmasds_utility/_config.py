@@ -618,7 +618,7 @@ def progress(verb, name, total, done=0):
         The size in bytes, or None if unknown.
     done : int, default 0
         The bytes already there when a resumed transfer starts; the callback
-        counts them in.
+        counts them in, and the start line names them from 1 MB on.
 
     Returns
     -------
@@ -629,7 +629,7 @@ def progress(verb, name, total, done=0):
     if not total or total < _PROGRESS_SIZE:
         return lambda done, _total=None: None
     start_line = f"{verb} {name} ({total // 1_000_000} MB)"
-    if done:
+    if done >= 1_000_000:  # less is not worth a mention, nor "0 MB"
         start_line += f", resuming from {done // 1_000_000} MB"
     resumed = done
     if not _hinted:
