@@ -663,9 +663,11 @@ def test_cut_transfer_keeps_what_arrived_for_the_next_download(
     download(target)
     assert target.read_bytes() == BODY
     assert hidden(home) == []
-    offsets, count = served_bytes(sftp_server, before)
+    # Nothing before the cut is read again. The number of bytes read is not
+    # checked: it varies between runs (3 of 100 on Python 3.14 read up to 36 kB
+    # more), while the offsets and the result do not.
+    offsets, _ = served_bytes(sftp_server, before)
     assert min(offsets) >= cut
-    assert count == len(BODY) - cut
 
 
 def test_retried_attempt_resumes_where_the_last_one_stopped(
