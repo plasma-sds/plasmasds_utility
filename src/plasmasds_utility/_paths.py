@@ -178,6 +178,75 @@ def public_remote(settings, prefix, key):
     return PurePosixPath(settings["public_root"], prefix, *parts)
 
 
+def staging_folder(settings, remote_folder):
+    """Return the folder on the server where uploads into remote_folder are staged.
+
+    The path of ``remote_folder`` is mirrored below ``staging_root``, so the tree,
+    the prefix and the folders of the key all stay apart; an absolute path is
+    mirrored without its leading ``/``.
+
+    Parameters
+    ----------
+    settings : dict
+        The merged settings; ``staging_root`` is used.
+    remote_folder : pathlib.PurePosixPath
+        A folder on the server, for example ``private_html/renate-od/a``.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        ``<staging_root>/<remote_folder>``.
+
+    Raises
+    ------
+    PathError
+        If ``remote_folder`` has a ``..`` part (from a configured root), which
+        would lead out of the staging folder.
+    """
+    parts = (
+        remote_folder.parts[1:] if remote_folder.is_absolute() else remote_folder.parts
+    )
+    if ".." in parts:
+        raise PathError(
+            f"cannot stage uploads into {remote_folder}: '..' would lead out of "
+            "the staging folder"
+        )
+    return PurePosixPath(settings["staging_root"], *parts)
+
+
+def staged_path(settings, remote, size, mtime_ns):
+    """Return the file on the server an upload to remote is written to first.
+
+    ``.<name>.<size>-<mtime_ns>.part`` in :func:`staging_folder` of the folder of
+    remote, named after the size and modification time (in nanoseconds) of the
+    local file, so the next upload of the same local file finds it, and one of a
+    changed file does not.
+
+    Parameters
+    ----------
+    settings : dict
+        The merged settings; ``staging_root`` is used.
+    remote : pathlib.PurePosixPath
+        Where the file goes on the server.
+    size : int
+        The size of the local file in bytes.
+    mtime_ns : int
+        The modification time of the local file, in nanoseconds.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The staged file.
+
+    Raises
+    ------
+    PathError
+        As for :func:`staging_folder`.
+    """
+    name = f".{remote.name}.{size}-{mtime_ns}.part"
+    return staging_folder(settings, remote.parent) / name
+
+
 def public_url(settings, prefix, key):
     """Return the HTTPS URL of a public data file.
 

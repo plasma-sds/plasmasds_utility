@@ -28,6 +28,15 @@ private_root = "private_html"
 # Apache serves this folder at public_url, so public downloads use HTTPS instead.
 public_root = "public_html"
 
+# SFTP only, for uploads in progress: an upload is written here first and moved
+# into private_root or public_root when complete, so an interrupted one can be
+# continued. The path below it mirrors the target path:
+#   <staging_root>/<private_root>/<prefix>/<folders of key>/.<name>.<size>-<mtime_ns>.part
+#   e.g. .plasmasds_partial/private_html/renate-od/a/.x.h5.<size>-<mtime_ns>.part
+# Never served over HTTP. Must be on the same file system as private_root and
+# public_root, because the move is a rename.
+staging_root = ".plasmasds_partial"
+
 # HTTPS only, for downloads of public data; no SSH key needed:
 #   <public_url>/<prefix>/<key>
 #   e.g. https://deep.reak.bme.hu/~data/renate-od/<key>
